@@ -664,95 +664,88 @@ namespace UnifiedPhotoBooth
             }
         }
         
-        private void BtnTestCamera_Click(object sender, RoutedEventArgs e)
+        private async void BtnTestCamera_Click(object sender, RoutedEventArgs e)
         {
-            int selectedIndex = cbCameras.SelectedIndex;
-            if (selectedIndex < 0) return;
-            
-            // Создаем окно для тестирования камеры
-            var testWindow = new Window
-            {
-                Title = "Тест камеры",
-                Width = 640,
-                Height = 480,
-                WindowStartupLocation = WindowStartupLocation.CenterOwner,
-                Owner = this
-            };
-            
-            // Создаем элемент для отображения видео
-            var image = new System.Windows.Controls.Image();
-            testWindow.Content = image;
-            
-            // Открываем камеру
-            var capture = new OpenCvSharp.VideoCapture(selectedIndex);
+            if (cbCameras.SelectedItem is not ComboBoxItem selected || selected.Tag is not int cameraIndex) return;
+            using var capture = new OpenCvSharp.VideoCapture(cameraIndex, OpenCvSharp.VideoCaptureAPIs.DSHOW);
             if (!capture.IsOpened())
             {
                 MessageBox.Show("Не удалось открыть выбранную камеру", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
-            
-            // Настраиваем таймер для обновления изображения
-            var timer = new System.Windows.Threading.DispatcherTimer
+            CameraConfiguration.ConfigurePhoto(capture);
+            var testWindow = new Window { Title = "Тест камеры", Width = 640, Height = 480,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner, Owner = this };
+            var image = new System.Windows.Controls.Image { Stretch = System.Windows.Media.Stretch.Uniform };
+            testWindow.Content = image;
+            using var cancellation = new System.Threading.CancellationTokenSource();
+            var token = cancellation.Token;
+            var previewFrames = new PreviewFrameBuffer();
+            string failure = null;
+            string rotation = (cbRotation.SelectedItem as ComboBoxItem)?.Content?.ToString();
+            bool mirror = chkMirrorMode.IsChecked == true;
+            var worker = Task.Run(() =>
             {
-                Interval = TimeSpan.FromMilliseconds(33) // ~30 fps
-            };
-            
-            // Режим поворота
-            string rotationMode = ((ComboBoxItem)cbRotation.SelectedItem).Content.ToString();
-            
-            // Зеркальное отображение
-            bool mirrorMode = chkMirrorMode.IsChecked == true;
-            
-            timer.Tick += (s, args) =>
-            {
-                using (var frame = new OpenCvSharp.Mat())
+                using var frame = new OpenCvSharp.Mat();
+                try
                 {
-                    if (capture.Read(frame))
+                    while (!token.IsCancellationRequested)
                     {
-                        // Применяем поворот
-                        OpenCvSharp.RotateFlags? rotateFlags = null;
-                        switch (rotationMode)
+                        if (!capture.Read(frame) || frame.Empty())
                         {
-                            case "90° вправо (вертикально)":
-                                rotateFlags = OpenCvSharp.RotateFlags.Rotate90Clockwise;
-                                break;
-                            case "90° влево (вертикально)":
-                                rotateFlags = OpenCvSharp.RotateFlags.Rotate90Counterclockwise;
-                                break;
-                            case "180°":
-                                rotateFlags = OpenCvSharp.RotateFlags.Rotate180;
-                                break;
+                            if (token.WaitHandle.WaitOne(10)) break;
+                            continue;
                         }
-                        
-                        if (rotateFlags.HasValue)
+                        switch (rotation)
                         {
-                            OpenCvSharp.Cv2.Rotate(frame, frame, rotateFlags.Value);
+                            case "90° вправо (вертикально)": OpenCvSharp.Cv2.Rotate(frame, frame, OpenCvSharp.RotateFlags.Rotate90Clockwise); break;
+                            case "90° влево (вертикально)": OpenCvSharp.Cv2.Rotate(frame, frame, OpenCvSharp.RotateFlags.Rotate90Counterclockwise); break;
+                            case "180°": OpenCvSharp.Cv2.Rotate(frame, frame, OpenCvSharp.RotateFlags.Rotate180); break;
                         }
-                        
-                        // Применяем зеркальное отображение
-                        if (mirrorMode)
-                        {
-                            OpenCvSharp.Cv2.Flip(frame, frame, OpenCvSharp.FlipMode.Y);
-                        }
-                        
-                        // Отображаем кадр
-                        image.Source = OpenCvSharp.WpfExtensions.BitmapSourceConverter.ToBitmapSource(frame);
+                        if (mirror) OpenCvSharp.Cv2.Flip(frame, frame, OpenCvSharp.FlipMode.Y);
+                        previewFrames.Publish(frame);
                     }
                 }
+                catch (Exception ex) { System.Threading.Interlocked.Exchange(ref failure, ex.Message); }
+            });
+            var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
+            timer.Tick += (s, args) =>
+            {
+                var preview = previewFrames.TakeLatest();
+                if (preview != null) image.Source = preview;
+                if (System.Threading.Interlocked.CompareExchange(ref failure, null, null) != null) testWindow.Close();
             };
-            
-            timer.Start();
-            
-            // Обработчик закрытия окна
-            testWindow.Closed += (s, args) =>
+            bool closing = false;
+            bool released = false;
+            testWindow.Closing += async (s, args) =>
+            {
+                if (released) return;
+                args.Cancel = true;
+                if (closing) return;
+                closing = true;
+                cancellation.Cancel();
+                timer.Stop();
+                testWindow.IsEnabled = false;
+                await System.Windows.Threading.Dispatcher.Yield();
+                await worker;
+                released = true;
+                testWindow.Close();
+            };
+            try
+            {
+                timer.Start();
+                testWindow.ShowDialog();
+            }
+            finally
             {
                 timer.Stop();
-                capture.Dispose();
-            };
-            
-            testWindow.ShowDialog();
+                cancellation.Cancel();
+                await worker;
+                previewFrames.Clear();
+            }
+            if (failure != null) MessageBox.Show(failure, "Ошибка камеры", MessageBoxButton.OK, MessageBoxImage.Error);
         }
-        
+
         private void BtnLoadFrameTemplate_Click(object sender, RoutedEventArgs e)
         {
             var openFileDialog = new OpenFileDialog

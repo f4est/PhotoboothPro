@@ -23,6 +23,27 @@ internal static class Program
         System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
         try
         {
+            if (args.Contains("--preview-benchmark"))
+            {
+                using var frame = new Mat(1080, 1920, MatType.CV_8UC3, new Scalar(30, 90, 150));
+                var processor = typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.PhotoImageProcessor").GetMethod("Resize");
+                var buffer = Activator.CreateInstance(typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.PreviewFrameBuffer"));
+                Action legacy = () =>
+                {
+                    using var resized = (Mat)processor.Invoke(null, new object[] { frame, 1800, 1200, ImageProcessingMode.Stretch });
+                    var bitmap = OpenCvSharp.WpfExtensions.BitmapSourceConverter.ToBitmapSource(resized);
+                    bitmap.Freeze();
+                };
+                Action optimized = () => { Call(buffer, "PublishPhoto", frame, ImageProcessingMode.Stretch); Call(buffer, "TakeLatest"); };
+                foreach (var action in new[] { legacy, optimized }) for (int i = 0; i < 10; i++) action();
+                foreach (var entry in new[] { (Name: "Previous processing (1800x1200)", Action: legacy), (Name: "Optimized processing (900x600)", Action: optimized) })
+                {
+                    var watch = Stopwatch.StartNew();
+                    for (int i = 0; i < 100; i++) entry.Action();
+                    Console.WriteLine($"{entry.Name}: {watch.Elapsed.TotalMilliseconds / 100:F2} ms/frame");
+                }
+                return 0;
+            }
             if (args.Contains("--cameras"))
             {
                 foreach (int index in new[] { 0, 1, 0 })
@@ -141,6 +162,53 @@ internal static class Program
                 Assert(crop.At<Vec3b>(0, 50).Item0 == 255, "Crop added unexpected borders");
                 Assert(!source.IsDisposed && source.Width == 200, "Processor damaged source ownership");
             });
+            Test("Preview keeps only the latest frozen frame and bounds its size", () =>
+            {
+                var buffer = Activator.CreateInstance(typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.PreviewFrameBuffer"));
+                using var source = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+                Call(buffer, "Publish", source);
+                source.SetTo(Scalar.White);
+                Call(buffer, "Publish", source);
+                var bitmap = (System.Windows.Media.Imaging.BitmapSource)Call(buffer, "TakeLatest");
+                Assert(bitmap.IsFrozen && bitmap.PixelWidth == 960 && bitmap.PixelHeight == 540, "Preview dimensions or thread safety are wrong");
+                byte[] pixel = new byte[3];
+                bitmap.CopyPixels(new Int32Rect(0, 0, 1, 1), pixel, 3, 0);
+                Assert(pixel[0] == 255, "Preview returned a stale frame");
+                Assert(Call(buffer, "TakeLatest") == null, "Preview accumulated old frames");
+            });
+            Test("Photo UI tick does not read the camera or shrink captured photos", () =>
+            {
+                var page = PhotoPage(fixture);
+                var camera = Field<VideoCapture>(page, "_capture");
+                double position = camera.Get(VideoCaptureProperties.PosFrames);
+                using var original = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.White);
+                Field<Mat>(page, "_latestFrame").Dispose();
+                Set(page, "_latestFrame", original.Clone());
+                Call(Field<object>(page, "_previewFrames"), "PublishPhoto", original, ImageProcessingMode.Stretch);
+                Call(page, "PreviewTimer_Tick", null, EventArgs.Empty);
+                Assert(camera.Get(VideoCaptureProperties.PosFrames) == position, "UI thread read the camera");
+                Call(page, "BtnStart_Click", null, null);
+                Call(page, "CountdownTimer_Tick", null, EventArgs.Empty);
+                var captured = (Mat)Photos(page)[0];
+                Assert(captured.Width == 1920 && captured.Height == 1080, "Screen optimization reduced photo resolution");
+                page.SuspendCamera();
+            });
+            Test("Photo worker stops before the camera and its frame buffer are released", () =>
+            {
+                var page = PhotoPage(fixture);
+                var camera = Field<VideoCapture>(page, "_capture");
+                var cancellation = new System.Threading.CancellationTokenSource();
+                Set(page, "_captureCts", cancellation);
+                var worker = Task.Run(() => Call(page, "CaptureLoop", camera, cancellation.Token));
+                Set(page, "_captureTask", worker);
+                Pump(100);
+                var stopping = page.SuspendCameraAsync();
+                var watch = Stopwatch.StartNew();
+                while (!stopping.IsCompleted && watch.Elapsed.TotalSeconds < 3) Pump(10);
+                Assert(stopping.IsCompletedSuccessfully && worker.IsCompleted, "Capture worker did not finish");
+                Assert(camera.IsDisposed && Field<Mat>(page, "_latestFrame") == null, "Native resources survived camera shutdown");
+                Assert(Call(Field<object>(page, "_previewFrames"), "TakeLatest") == null, "Stopped camera left a stale preview");
+            });
             Test("Video capture supplies frames and timer writes the expected frame count", () =>
             {
                 var page = new VideoBoothPage(OfflineDrive());
@@ -159,6 +227,37 @@ internal static class Program
                 Call(page, "CleanupRecording");
                 using var result = new VideoCapture(recording);
                 Assert(result.Get(VideoCaptureProperties.FrameCount) == 30, "Recording contains missing or duplicate frames");
+            });
+            Test("Low recording FPS does not throttle live preview", () =>
+            {
+                SettingsWindow.AppSettings = new AppSettings { VideoFps = 1 };
+                var page = new VideoBoothPage(OfflineDrive());
+                using var camera = new VideoCapture(fixture);
+                using var cancellation = new System.Threading.CancellationTokenSource();
+                var capture = Task.Run(() => Call(page, "CaptureLoop", camera, cancellation.Token));
+                System.Threading.Thread.Sleep(350);
+                cancellation.Cancel();
+                Assert(capture.Wait(3000), "Capture did not stop");
+                Assert(camera.Get(VideoCaptureProperties.PosFrames) >= 5, "Preview is throttled by recording FPS");
+                Call(page, "CleanupRecording");
+            });
+            Test("Video overlay is reused across frames", () =>
+            {
+                string overlayPath = Path.Combine(TempDir, "overlay.png");
+                using var overlay = new Mat(20, 20, MatType.CV_8UC4, new Scalar(0, 0, 255, 255));
+                Cv2.ImWrite(overlayPath, overlay);
+                SettingsWindow.AppSettings = new AppSettings { OverlayImagePath = overlayPath };
+                var page = new VideoBoothPage(OfflineDrive());
+                using var frame = new Mat(120, 160, MatType.CV_8UC3, Scalar.Black);
+                Call(page, "ApplyOverlay", frame);
+                var cached = Field<Mat>(page, "_cachedOverlay");
+                File.Delete(overlayPath);
+                frame.SetTo(Scalar.Black);
+                Call(page, "ApplyOverlay", frame);
+                Assert(ReferenceEquals(cached, Field<Mat>(page, "_cachedOverlay")), "Overlay was reloaded");
+                Assert(frame.At<Vec3b>(0, 0).Item2 == 255, "Cached overlay was not applied");
+                cached.Dispose();
+                SettingsWindow.AppSettings.OverlayImagePath = null;
             });
             Test("Failed upload is reported instead of producing a success QR", () =>
             {
@@ -197,7 +296,12 @@ internal static class Program
     {
         SettingsWindow.AppSettings = new AppSettings { PhotoCountdownTime = 1, PhotoCount = 2 };
         var page = new PhotoBoothPage(OfflineDrive());
-        Set(page, "_capture", new VideoCapture(fixture));
+        var camera = new VideoCapture(fixture);
+        Set(page, "_capture", camera);
+        using var frame = new Mat();
+        Assert(camera.Read(frame), "Fixture did not supply a frame");
+        Set(page, "_latestFrame", frame.Clone());
+        Set(page, "_latestFrameTime", Stopwatch.GetTimestamp());
         Set(page, "_previewRunning", true);
         return page;
     }

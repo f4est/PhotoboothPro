@@ -64,7 +64,7 @@ namespace UnifiedPhotoBooth
 
         private async Task SuspendCurrentCameraAsync()
         {
-            if (MainFrame.Content is PhotoBoothPage photo) photo.SuspendCamera();
+            if (MainFrame.Content is PhotoBoothPage photo) await photo.SuspendCameraAsync();
             if (MainFrame.Content is VideoBoothPage video) await video.SuspendCameraAsync();
         }
 

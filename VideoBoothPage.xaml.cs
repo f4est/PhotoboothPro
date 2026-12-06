@@ -27,6 +27,10 @@ namespace UnifiedPhotoBooth
         
         private VideoCapture _capture;
         private DispatcherTimer _previewTimer;
+        private readonly PreviewFrameBuffer _previewFrames = new PreviewFrameBuffer();
+        private Mat _cachedOverlay;
+        private string _cachedOverlayPath;
+        private OpenCvSharp.Size _cachedOverlaySize;
         private System.Threading.CancellationTokenSource _captureCts;
         private System.Threading.Tasks.Task _captureTask;
         
@@ -82,9 +86,13 @@ namespace UnifiedPhotoBooth
                 txtEventName.Text = _eventName;
             }
             
-            // Инициализация таймера предпросмотра (больше не управляет захватом кадров)
+            // UI only presents the most recent frame prepared by the capture worker.
             _previewTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
-            _previewTimer.Tick += (s, e) => { /* зарезервировано */ };
+            _previewTimer.Tick += (s, e) =>
+            {
+                var preview = _previewFrames.TakeLatest();
+                if (preview != null) imgPreview.Source = preview;
+            };
             
             
             
@@ -161,6 +169,7 @@ namespace UnifiedPhotoBooth
                 var token = _captureCts.Token;
                 var camera = _capture;
                 _captureTask = Task.Run(() => CaptureLoop(camera, token));
+                _previewTimer.Start();
 
                 ShowStatus("Готов к записи", "Нажмите 'Начать запись', чтобы записать видео");
             }
@@ -174,6 +183,7 @@ namespace UnifiedPhotoBooth
         
         private Task StopPreviewAsync()
         {
+            _previewTimer.Stop();
             if (_capture == null) return _previewStopTask;
             var source = _captureCts;
             var camera = _capture;
@@ -192,6 +202,10 @@ namespace UnifiedPhotoBooth
                 {
                     camera.Dispose();
                     source?.Dispose();
+                    _previewFrames.Clear();
+                    _cachedOverlay?.Dispose();
+                    _cachedOverlay = null;
+                    _cachedOverlayPath = null;
                     lock (_frameLock) { _lastFrame?.Dispose(); _lastFrame = null; }
                 }
             }
@@ -264,67 +278,45 @@ namespace UnifiedPhotoBooth
         
         private void CaptureLoop(VideoCapture camera, System.Threading.CancellationToken token)
         {
-            // Определяем целевой FPS для предпросмотра и записи
-            double cameraFps = SettingsWindow.AppSettings.VideoFps;
-            if (cameraFps <= 0)
+            // Recording FPS controls the writer, not the responsiveness of the live preview.
+            var minimumFrameInterval = TimeSpan.FromSeconds(1.0 / 60);
+            using var frame = new Mat();
+            while (!token.IsCancellationRequested)
             {
-                cameraFps = camera.Get(OpenCvSharp.VideoCaptureProperties.Fps);
-                if (cameraFps <= 0) cameraFps = 30.0;
-            }
-
-            var frameInterval = TimeSpan.FromMilliseconds(System.Math.Max(1, 1000.0 / cameraFps));
-
-            while (!token.IsCancellationRequested && camera.IsOpened())
-            {
+                long started = Stopwatch.GetTimestamp();
                 try
                 {
-                    using (var frame = new Mat())
+                    if (!camera.Read(frame) || frame.Empty())
                     {
-                        if (!camera.Read(frame) || frame.Empty())
-                        {
-                            System.Threading.Thread.Sleep(1);
-                            continue;
-                        }
-
-                        ApplyRotation(frame);
-                        if (SettingsWindow.AppSettings.MirrorMode)
-                        {
-                            Cv2.Flip(frame, frame, FlipMode.Y);
-                        }
-
-                        Mat processed = AdjustAspectRatio(frame, 1200.0 / 1800.0);
+                        if (token.WaitHandle.WaitOne(10)) break;
+                        continue;
+                    }
+                    ApplyRotation(frame);
+                    if (SettingsWindow.AppSettings.MirrorMode) Cv2.Flip(frame, frame, FlipMode.Y);
+                    var processed = AdjustAspectRatio(frame, 1200.0 / 1800.0);
+                    try
+                    {
                         ApplyOverlay(processed);
-
-                        // The writer timer consumes this buffer at the configured frame rate.
                         lock (_frameLock)
                         {
                             _lastFrame?.Dispose();
                             _lastFrame = processed.Clone();
                         }
-
-                        // Обновляем предпросмотр всегда (не ограничиваем частотой)
-                        var bmp = BitmapSourceConverter.ToBitmapSource(processed);
-                        // Важно: замораживаем BitmapSource, чтобы безопасно передать его в UI-поток
-                        if (bmp.CanFreeze)
-                        {
-                            bmp.Freeze();
-                        }
-                        Dispatcher.BeginInvoke(new Action(() =>
-                        {
-                            if (!token.IsCancellationRequested && IsLoaded) imgPreview.Source = bmp;
-                        }), DispatcherPriority.Background);
-
-                        if (processed != frame) processed.Dispose();
+                        _previewFrames.Publish(processed);
                     }
+                    finally { if (processed != frame) processed.Dispose(); }
                 }
                 catch (Exception ex)
                 {
-                    System.Diagnostics.Debug.WriteLine($"Ошибка в CaptureLoop: {ex.Message}");
+                    Debug.WriteLine($"Ошибка в CaptureLoop: {ex.Message}");
+                    if (token.WaitHandle.WaitOne(10)) break;
                 }
-                if (token.WaitHandle.WaitOne(frameInterval)) break;
+                // Camera.Read already waits for a frame. Wait only for any remaining interval.
+                var remaining = minimumFrameInterval - Stopwatch.GetElapsedTime(started);
+                if (remaining > TimeSpan.Zero && token.WaitHandle.WaitOne(remaining)) break;
             }
         }
-        
+
         private void ApplyRotation(Mat frame)
         {
             OpenCvSharp.RotateFlags? rotateMode = null;
@@ -351,71 +343,71 @@ namespace UnifiedPhotoBooth
         private void ApplyOverlay(Mat frame)
         {
             string overlayPath = SettingsWindow.AppSettings.OverlayImagePath;
-            if (string.IsNullOrEmpty(overlayPath) || !System.IO.File.Exists(overlayPath))
-                return;
-            
+            if (string.IsNullOrEmpty(overlayPath)) return;
             try
             {
-                using (var overlay = Cv2.ImRead(overlayPath, ImreadModes.Unchanged))
+                if (_cachedOverlayPath != overlayPath || _cachedOverlaySize != frame.Size())
                 {
-                    if (overlay.Empty())
-                        return;
-                    
-                    // Масштабируем оверлей под размер кадра
-                    var resizedOverlay = new Mat();
-                    Cv2.Resize(overlay, resizedOverlay, frame.Size());
-                    
-                    // Если у оверлея есть альфа-канал (прозрачность)
-                    if (resizedOverlay.Channels() == 4)
-                    {
-                        // Используем первую перегрузку, которая возвращает массив Mat
-                        Mat[] bgra = Cv2.Split(resizedOverlay);
+                    _cachedOverlay?.Dispose();
+                    _cachedOverlay = null;
+                    _cachedOverlayPath = overlayPath;
+                    _cachedOverlaySize = frame.Size();
+                    if (!File.Exists(overlayPath)) return;
+                    using var overlay = Cv2.ImRead(overlayPath, ImreadModes.Unchanged);
+                    if (overlay.Empty()) return;
+                    _cachedOverlay = new Mat();
+                    Cv2.Resize(overlay, _cachedOverlay, frame.Size());
+                }
+                if (_cachedOverlay == null) return;
+                var resizedOverlay = _cachedOverlay;
+                // Если у оверлея есть альфа-канал (прозрачность)
+                if (resizedOverlay.Channels() == 4)
+                {
+                    // Используем первую перегрузку, которая возвращает массив Mat
+                    Mat[] bgra = Cv2.Split(resizedOverlay);
                         
-                        // Используем alpha канал
-                        using (var alpha = bgra[3])
+                    // Используем alpha канал
+                    using (var alpha = bgra[3])
+                    {
+                        // Накладываем с учетом прозрачности
+                        for (int i = 0; i < 3; i++)
                         {
-                            // Накладываем с учетом прозрачности
-                            for (int i = 0; i < 3; i++)
+                            using (var dst = new Mat())
                             {
-                                using (var dst = new Mat())
+                                Cv2.BitwiseAnd(bgra[i], bgra[i], dst, alpha);
+                                using (var invAlpha = new Mat())
                                 {
-                                    Cv2.BitwiseAnd(bgra[i], bgra[i], dst, alpha);
-                                    using (var invAlpha = new Mat())
+                                    Cv2.BitwiseNot(alpha, invAlpha);
+                                    using (var frameChannel = new Mat())
                                     {
-                                        Cv2.BitwiseNot(alpha, invAlpha);
-                                        using (var frameChannel = new Mat())
+                                        Cv2.ExtractChannel(frame, frameChannel, i);
+                                        using (var dstFrame = new Mat())
                                         {
-                                            Cv2.ExtractChannel(frame, frameChannel, i);
-                                            using (var dstFrame = new Mat())
-                                            {
-                                                Cv2.BitwiseAnd(frameChannel, frameChannel, dstFrame, invAlpha);
-                                                Cv2.Add(dst, dstFrame, dst);
-                                                Cv2.InsertChannel(dst, frame, i);
-                                            }
+                                            Cv2.BitwiseAnd(frameChannel, frameChannel, dstFrame, invAlpha);
+                                            Cv2.Add(dst, dstFrame, dst);
+                                            Cv2.InsertChannel(dst, frame, i);
                                         }
                                     }
                                 }
                             }
+                        }
                             
-                            // Освобождаем ресурсы каналов
-                            for (int i = 0; i < 4; i++)
+                        // Освобождаем ресурсы каналов
+                        for (int i = 0; i < 4; i++)
+                        {
+                            if (i != 3) // alpha уже в using
                             {
-                                if (i != 3) // alpha уже в using
-                                {
-                                    bgra[i]?.Dispose();
-                                }
+                                bgra[i]?.Dispose();
                             }
                         }
                     }
-                    else
-                    {
-                        // Если нет прозрачности, просто накладываем с прозрачностью
-                        Cv2.AddWeighted(frame, 0.7, resizedOverlay, 0.3, 0, frame);
-                    }
-                    
-                    // Освобождаем ресурсы
-                    resizedOverlay?.Dispose();
                 }
+                else
+                {
+                    // Если нет прозрачности, просто накладываем с прозрачностью
+                    Cv2.AddWeighted(frame, 0.7, resizedOverlay, 0.3, 0, frame);
+                }
+
             }
             catch
             {

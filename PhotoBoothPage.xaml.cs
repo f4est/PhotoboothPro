@@ -26,7 +26,15 @@ namespace UnifiedPhotoBooth
         
         private VideoCapture _capture;
         private DispatcherTimer _previewTimer;
-        private bool _previewRunning;
+        private volatile bool _previewRunning;
+        private System.Threading.CancellationTokenSource _captureCts;
+        private Task _captureTask;
+        private Task _previewStopTask = Task.CompletedTask;
+        private readonly object _frameLock = new object();
+        private Mat _latestFrame;
+        private long _latestFrameTime;
+        private readonly PreviewFrameBuffer _previewFrames = new PreviewFrameBuffer();
+        private string _previewFailure;
         
         private int _currentPhotoIndex = 0;
         private List<Mat> _capturedPhotos;
@@ -87,9 +95,10 @@ namespace UnifiedPhotoBooth
             return "Неизвестное событие";
         }
         
-        private void PhotoBoothPage_Loaded(object sender, RoutedEventArgs e)
+        private async void PhotoBoothPage_Loaded(object sender, RoutedEventArgs e)
         {
-            StartPreview();
+            await _previewStopTask;
+            if (IsLoaded) StartPreview();
         }
         
         private void PhotoBoothPage_Unloaded(object sender, RoutedEventArgs e)
@@ -110,26 +119,23 @@ namespace UnifiedPhotoBooth
         
         private void StartPreview()
         {
-            StopPreview();
+            if (_capture != null) return;
             try
             {
-                // Инициализация камеры
                 _capture = new VideoCapture(SettingsWindow.AppSettings.CameraIndex, VideoCaptureAPIs.DSHOW);
                 if (!_capture.IsOpened())
-                {
-                    StopPreview();
-                    ShowError("Не удалось открыть камеру. Проверьте настройки.");
-                    return;
-                }
-                
-                // Устанавливаем максимально возможное разрешение камеры
-                _capture.Set(VideoCaptureProperties.FrameWidth, 1920);
-                _capture.Set(VideoCaptureProperties.FrameHeight, 1080);
-                
+                    throw new InvalidOperationException("Не удалось открыть камеру. Проверьте настройки.");
+
+                CameraConfiguration.ConfigurePhoto(_capture);
+                _captureCts = new System.Threading.CancellationTokenSource();
+                var camera = _capture;
+                var token = _captureCts.Token;
                 _previewRunning = true;
+                _previewFailure = null;
+                btnStart.IsEnabled = false;
+                _captureTask = Task.Run(() => CaptureLoop(camera, token));
                 _previewTimer.Start();
-                
-                ShowStatus("Готов к съемке", "Нажмите 'Начать', чтобы сделать фотографии");
+                ShowStatus("Запуск камеры", "Подготовка предпросмотра...");
             }
             catch (Exception ex)
             {
@@ -137,59 +143,88 @@ namespace UnifiedPhotoBooth
                 ShowError($"Ошибка при запуске предпросмотра: {ex.Message}");
             }
         }
-        
+
         private void StopPreview()
         {
             _previewRunning = false;
             _previewTimer.Stop();
-            
-            _capture?.Dispose();
+            if (_capture == null) return;
+            var camera = _capture;
+            var source = _captureCts;
+            var captureTask = _captureTask;
+            source?.Cancel();
             _capture = null;
-        }
-        
-        private void PreviewTimer_Tick(object sender, EventArgs e)
-        {
-            if (!_previewRunning || _capture == null || !_capture.IsOpened())
-                return;
-            
-            try
-            {
-                using (var frame = new Mat())
-                {
-                    if (_capture.Read(frame) && !frame.Empty())
-                    {
-                        // Применяем поворот, если необходимо
-                        ApplyRotation(frame);
-                    
-                        // Применяем зеркальное отображение, если включено
-                        if (SettingsWindow.AppSettings.MirrorMode)
-                        {
-                            Cv2.Flip(frame, frame, FlipMode.Y);
-                        }
-                    
-                        // Обрабатываем фото в соответствии с настройками
-                        Mat processedFrame = PhotoImageProcessor.Resize(frame, 1800, 1200, SettingsWindow.AppSettings.PhotoProcessingMode);
-                    
-                        // Отображаем кадр
-                        imgPreview.Source = BitmapSourceConverter.ToBitmapSource(processedFrame);
+            _captureCts = null;
+            _captureTask = null;
+            _previewStopTask = ReleaseCameraAsync();
 
-                        // Освобождаем ресурсы
-                        if (processedFrame != frame)
-                        {
-                            processedFrame.Dispose();
-                        }
-                    }
+            async Task ReleaseCameraAsync()
+            {
+                try { if (captureTask != null) await captureTask; }
+                finally
+                {
+                    camera.Dispose();
+                    source?.Dispose();
+                    lock (_frameLock) { _latestFrame?.Dispose(); _latestFrame = null; }
+                    _previewFrames.Clear();
                 }
             }
-            catch (Exception ex)
+        }
+
+        private void CaptureLoop(VideoCapture camera, System.Threading.CancellationToken token)
+        {
+            using var frame = new Mat();
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    if (!camera.Read(frame) || frame.Empty())
+                    {
+                        if (token.WaitHandle.WaitOne(10)) break;
+                        continue;
+                    }
+                    ApplyRotation(frame);
+                    if (SettingsWindow.AppSettings.MirrorMode) Cv2.Flip(frame, frame, FlipMode.Y);
+                    lock (_frameLock)
+                    {
+                        _latestFrame?.Dispose();
+                        _latestFrame = frame.Clone();
+                        _latestFrameTime = Stopwatch.GetTimestamp();
+                    }
+                    _previewFrames.PublishPhoto(frame, SettingsWindow.AppSettings.PhotoProcessingMode);
+                }
+                catch (Exception ex)
+                {
+                    if (!token.IsCancellationRequested)
+                        System.Threading.Interlocked.Exchange(ref _previewFailure, ex.Message);
+                    break;
+                }
+            }
+        }
+
+        private void PreviewTimer_Tick(object sender, EventArgs e)
+        {
+            if (!_previewRunning) return;
+            var failure = System.Threading.Interlocked.Exchange(ref _previewFailure, null);
+            if (failure != null)
             {
                 CancelCapture();
                 StopPreview();
                 btnStart.Visibility = Visibility.Visible;
-                ShowStatus("Камера недоступна", ex.Message);
+                ShowStatus("Камера недоступна", failure);
+                return;
+            }
+            var preview = _previewFrames.TakeLatest();
+            if (preview == null) return;
+            imgPreview.Source = preview;
+            if (!btnStart.IsEnabled)
+            {
+                btnStart.IsEnabled = true;
+                if (!_session.IsActive && _finalImagePath == null)
+                    ShowStatus("Готов к съемке", "Нажмите 'Начать', чтобы сделать фотографии");
             }
         }
-        
+
         private void ApplyRotation(Mat frame)
         {
             OpenCvSharp.RotateFlags? rotateMode = null;
@@ -277,57 +312,37 @@ namespace UnifiedPhotoBooth
         
         private async void CapturePhoto()
         {
-            if (!_session.IsActive || !_previewRunning || _capture == null)
-                return;
+            if (!_session.IsActive || !_previewRunning || _capture == null) return;
             var token = _session.Token;
             try
             {
-                using (var frame = new Mat())
+                // The capture worker alone reads the camera. Photos keep its full resolution.
+                Mat snapshot;
+                lock (_frameLock)
                 {
-                    if (_capture.Read(frame) && !frame.Empty())
-                    {
-                        // Применяем поворот и зеркальное отображение
-                        ApplyRotation(frame);
-
-                        if (SettingsWindow.AppSettings.MirrorMode)
-                        {
-                            Cv2.Flip(frame, frame, FlipMode.Y);
-                        }
-                    
-                        // Обрабатываем фото в соответствии с настройками
-                        Mat processedFrame = frame.Clone();
-                    
-                        // Добавляем обработанное фото в список
-                        _capturedPhotos.Add(processedFrame);
-                    
-                        ShowStatus($"Фото {_currentPhotoIndex + 1} из {SettingsWindow.AppSettings.PhotoCount}", "Фотография сделана!");
-                    
-                        _currentPhotoIndex++;
-                    
-                        // Проверяем, нужно ли сделать еще фотографии
-                        if (_currentPhotoIndex < SettingsWindow.AppSettings.PhotoCount)
-                        {
-                            // Даем паузу между фотографиями
-                            await Task.Delay(1000, token);
-                            token.ThrowIfCancellationRequested();
-                            ShowStatus($"Подготовка к фото {_currentPhotoIndex + 1}", "Позируйте для следующей фотографии");
-                            StartPhotoProcess();
-                        }
-                        else
-                        {
-                            // Все фотографии сделаны, переходим к их обработке
-                            await Task.Delay(1000, token);
-                            token.ThrowIfCancellationRequested();
-                            ShowStatus("Обработка фотографий", "Пожалуйста, подождите...");
-                            ProcessPhotos();
-                            _session.Cancel();
-                        }
-                    }
-                    else
-                    {
-                        BtnReset_Click(null, null);
-                        ShowError("Не удалось сделать фотографию. Проверьте камеру.");
-                    }
+                    snapshot = _latestFrame != null && Stopwatch.GetElapsedTime(_latestFrameTime).TotalSeconds < 3
+                        ? _latestFrame.Clone() : null;
+                }
+                if (snapshot == null || snapshot.Empty())
+                {
+                    snapshot?.Dispose();
+                    throw new InvalidOperationException("Камера ещё не передала кадр. Повторите съемку.");
+                }
+                _capturedPhotos.Add(snapshot);
+                _currentPhotoIndex++;
+                ShowStatus($"Фото {_currentPhotoIndex} из {SettingsWindow.AppSettings.PhotoCount}", "Фотография сделана!");
+                await Task.Delay(1000, token);
+                token.ThrowIfCancellationRequested();
+                if (_currentPhotoIndex < SettingsWindow.AppSettings.PhotoCount)
+                {
+                    ShowStatus($"Подготовка к фото {_currentPhotoIndex + 1}", "Позируйте для следующей фотографии");
+                    StartPhotoProcess();
+                }
+                else
+                {
+                    ShowStatus("Обработка фотографий", "Пожалуйста, подождите...");
+                    ProcessPhotos();
+                    _session.Cancel();
                 }
             }
             catch (OperationCanceledException) { }
@@ -337,7 +352,7 @@ namespace UnifiedPhotoBooth
                 ShowError($"Ошибка при съемке: {ex.Message}");
             }
         }
-        
+
         private void BtnReset_Click(object sender, RoutedEventArgs e)
         {
             CancelCapture();
@@ -382,6 +397,12 @@ namespace UnifiedPhotoBooth
             StopPreview();
             foreach (var photo in _capturedPhotos) photo?.Dispose();
             _capturedPhotos.Clear();
+        }
+
+        public async Task SuspendCameraAsync()
+        {
+            SuspendCamera();
+            await _previewStopTask;
         }
 
         public void ResumeCamera() => StartPreview();
