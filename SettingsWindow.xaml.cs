@@ -89,6 +89,9 @@ namespace UnifiedPhotoBooth
     {
         // Статические настройки приложения
         public static AppSettings AppSettings { get; set; } = new AppSettings();
+        private readonly AppSettings _originalSettings;
+        private bool _aligningPhotoSize;
+        public bool SettingsSaved { get; private set; }
         
         // Переменные для редактирования позиций фотографий
         private Canvas _positionCanvas;
@@ -98,7 +101,11 @@ namespace UnifiedPhotoBooth
         
         public SettingsWindow()
         {
+            _originalSettings = AppSettings;
+            AppSettings = System.Text.Json.JsonSerializer.Deserialize<AppSettings>(
+                System.Text.Json.JsonSerializer.Serialize(_originalSettings));
             InitializeComponent();
+            Closed += (s, e) => { if (!SettingsSaved) AppSettings = _originalSettings; };
             
             // Устанавливаем окно поверх всех окон
             this.Topmost = true;
@@ -107,8 +114,8 @@ namespace UnifiedPhotoBooth
             // Инициализируем UI элементы на основе настроек
             InitializeUIFromSettings();
             cbPhotoOutputOrientation.SelectionChanged += (s, e) => AlignPhotoOutputSize();
-            txtPhotoOutputWidth.TextChanged += (s, e) => UpdatePhotoOutputSummary();
-            txtPhotoOutputHeight.TextChanged += (s, e) => UpdatePhotoOutputSummary();
+            txtPhotoOutputWidth.TextChanged += PhotoOutputSizeEdited;
+            txtPhotoOutputHeight.TextChanged += PhotoOutputSizeEdited;
             cbPrintOrientation.SelectionChanged += (s, e) => AlignPhotoOutputSize();
             AlignPhotoOutputSize();
             
@@ -1610,7 +1617,6 @@ namespace UnifiedPhotoBooth
                 }
                 
                 // Сохраняем настройки сразу
-                SettingsManager.SaveSettings(AppSettings);
                 
                 editTextBorder.Visibility = Visibility.Collapsed;
             };
@@ -1634,7 +1640,6 @@ namespace UnifiedPhotoBooth
                 }
                 
                 // Сохраняем настройки сразу
-                SettingsManager.SaveSettings(AppSettings);
             };
             
             // Подключаем обновление текстовых маркеров к изменению основных настроек
@@ -2328,7 +2333,6 @@ namespace UnifiedPhotoBooth
             }
             
             // Применяем настройки сразу
-            SettingsManager.SaveSettings(AppSettings);
             
             MessageBox.Show("Шаблон рамки очищен", "Информация", MessageBoxButton.OK, MessageBoxImage.Information);
         }
@@ -2521,6 +2525,11 @@ namespace UnifiedPhotoBooth
         
         private void BtnSave_Click(object sender, RoutedEventArgs e)
         {
+            if (SaveFromControls()) DialogResult = true;
+        }
+
+        private bool SaveFromControls()
+        {
             try
             {
                 ApplyPhotoOutputSettings();
@@ -2672,11 +2681,8 @@ namespace UnifiedPhotoBooth
                 // Сохраняем настройки
                 if (SettingsManager.SaveSettings(AppSettings))
                 {
-                    MessageBox.Show("Настройки успешно сохранены.", "Информация", 
-                                   MessageBoxButton.OK, MessageBoxImage.Information);
-                    
-                    // Закрываем окно настроек
-                    this.Close();
+                    SettingsSaved = true;
+                    return true;
                 }
                 else
                 {
@@ -2689,6 +2695,7 @@ namespace UnifiedPhotoBooth
                 MessageBox.Show($"Ошибка при сохранении настроек: {ex.Message}", "Ошибка", 
                                MessageBoxButton.OK, MessageBoxImage.Error);
             }
+            return false;
         }
         
         // Метод для инициализации позиций фотографий по умолчанию
@@ -2976,6 +2983,8 @@ namespace UnifiedPhotoBooth
 
         private void AlignPhotoOutputSize()
         {
+            if (_aligningPhotoSize) return;
+            _aligningPhotoSize = true;
             try
             {
                 var size = PhotoLayout.OutputSize(PhotoOutputDraft());
@@ -2983,6 +2992,17 @@ namespace UnifiedPhotoBooth
                 txtPhotoOutputHeight.Text = size.Height.ToString();
             }
             catch (ArgumentException) { }
+            finally { _aligningPhotoSize = false; }
+            UpdatePhotoOutputSummary();
+        }
+
+        private void PhotoOutputSizeEdited(object sender, TextChangedEventArgs e)
+        {
+            if (_aligningPhotoSize) return;
+            // Explicitly entered width and height take precedence over printer orientation.
+            _aligningPhotoSize = true;
+            try { cbPhotoOutputOrientation.SelectedValue = "Dimensions"; }
+            finally { _aligningPhotoSize = false; }
             UpdatePhotoOutputSummary();
         }
 

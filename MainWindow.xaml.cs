@@ -62,9 +62,13 @@ namespace UnifiedPhotoBooth
             };
         }
 
-        private async Task SuspendCurrentCameraAsync()
+        private async Task SuspendCurrentCameraAsync(bool forSettings = false)
         {
-            if (MainFrame.Content is PhotoBoothPage photo) await photo.SuspendCameraAsync();
+            if (MainFrame.Content is PhotoBoothPage photo)
+            {
+                if (forSettings) await photo.SuspendForSettingsAsync();
+                else await photo.SuspendCameraAsync();
+            }
             if (MainFrame.Content is VideoBoothPage video) await video.SuspendCameraAsync();
         }
 
@@ -212,18 +216,19 @@ namespace UnifiedPhotoBooth
         {
             if (_changingPage || _closing) return;
             _changingPage = true;
+            bool saved = false;
             try
             {
-                await SuspendCurrentCameraAsync();
+                await SuspendCurrentCameraAsync(forSettings: true);
                 var settingsWindow = new SettingsWindow { Owner = this, WindowState = WindowState.Maximized, ResizeMode = ResizeMode.CanResize };
-                settingsWindow.ShowDialog();
+                saved = settingsWindow.ShowDialog() == true;
             }
             finally
             {
                 _changingPage = false;
                 if (!_closing)
                 {
-                    if (MainFrame.Content is PhotoBoothPage photo) photo.ResumeCamera();
+                    if (MainFrame.Content is PhotoBoothPage photo) photo.ResumeAfterSettings(saved);
                     if (MainFrame.Content is VideoBoothPage video) video.ResumeCamera();
                 }
             }

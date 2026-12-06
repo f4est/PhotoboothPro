@@ -36,6 +36,7 @@ namespace UnifiedPhotoBooth
         private readonly PreviewFrameBuffer _previewFrames = new PreviewFrameBuffer();
         private string _previewFailure;
         private IReadOnlyList<Rect> _previewAreas;
+        private string _renderedLayout;
         
         private int _currentPhotoIndex = 0;
         private List<Mat> _capturedPhotos;
@@ -138,7 +139,7 @@ namespace UnifiedPhotoBooth
                 btnStart.IsEnabled = false;
                 _captureTask = Task.Run(() => CaptureLoop(camera, token));
                 _previewTimer.Start();
-                ShowStatus("Запуск камеры", "Подготовка предпросмотра...");
+                if (_finalImagePath == null) ShowStatus("Запуск камеры", "Подготовка предпросмотра...");
             }
             catch (Exception ex)
             {
@@ -364,6 +365,7 @@ namespace UnifiedPhotoBooth
             _finalImagePath = null;
             _lastUniversalFolderId = null;
             imgResult.Source = null;
+            _renderedLayout = null;
             imgQrCode.Source = null;
             // Сбрасываем состояние
             _currentPhotoIndex = 0;
@@ -408,6 +410,49 @@ namespace UnifiedPhotoBooth
         {
             SuspendCamera();
             await _previewStopTask;
+        }
+
+        public async Task SuspendForSettingsAsync()
+        {
+            if (_session.IsActive) BtnReset_Click(null, null);
+            StopPreview();
+            await _previewStopTask;
+        }
+
+        private string CurrentLayoutSignature()
+        {
+            var size = PhotoLayout.OutputSize(SettingsWindow.AppSettings);
+            return System.Text.Json.JsonSerializer.Serialize(new
+            {
+                Width = size.Width, Height = size.Height,
+                SettingsWindow.AppSettings.PhotoProcessingMode,
+                SettingsWindow.AppSettings.FrameTemplatePath,
+                SettingsWindow.AppSettings.PhotoPositions,
+                SettingsWindow.AppSettings.TextElements,
+                SettingsWindow.AppSettings.PhotoLayoutWidth,
+                SettingsWindow.AppSettings.PhotoLayoutHeight
+            });
+        }
+
+        private void ApplySavedPhotoSettings()
+        {
+            if (string.IsNullOrEmpty(_finalImagePath)) return;
+            if (_capturedPhotos.Count != SettingsWindow.AppSettings.PhotoCount)
+            {
+                BtnReset_Click(null, null);
+                return;
+            }
+            if (_renderedLayout == CurrentLayoutSignature()) return;
+            RenderPhotos(false);
+            var size = PhotoLayout.OutputSize(SettingsWindow.AppSettings);
+            ShowStatus("Результат обновлён", $"{size.Width} × {size.Height} px. Новые размер и обрезка применены к готовому фото");
+        }
+
+        public void ResumeAfterSettings(bool saved)
+        {
+            try { if (saved) ApplySavedPhotoSettings(); }
+            catch (Exception ex) { ShowError($"Не удалось обновить готовое фото: {ex.Message}"); }
+            finally { StartPreview(); }
         }
 
         public void ResumeCamera() => StartPreview();
@@ -887,16 +932,26 @@ namespace UnifiedPhotoBooth
         
         private void ProcessPhotos()
         {
+            RenderPhotos(true);
+        }
+
+        private void RenderPhotos(bool upload)
+        {
             using var finalImage = CreateCollage();
             SaveImageLocally(finalImage);
             imgPreview.Visibility = Visibility.Collapsed;
             imgResult.Source = BitmapSourceConverter.ToBitmapSource(finalImage);
             imgResult.Visibility = Visibility.Visible;
+            _lastUniversalFolderId = null;
+            imgQrCode.Source = null;
+            imgQrCode.Visibility = Visibility.Collapsed;
+            txtQrCodeUrl.Visibility = Visibility.Collapsed;
+            _renderedLayout = CurrentLayoutSignature();
             ShowStatus("Коллаж готов", "Ваши фотографии готовы!");
             btnReset.Visibility = Visibility.Visible;
             UpdateShareButtonVisibility();
             btnPrint.Visibility = Visibility.Visible;
-            UploadToGoogleDriveAsync(_finalImagePath);
+            if (upload) UploadToGoogleDriveAsync(_finalImagePath);
         }
         
         private void SaveImageLocally(Mat finalImage)

@@ -147,6 +147,94 @@ internal static class Program
                 return 0;
             }
             string fixture = CreateVideo();
+            Test("Manually entered portrait dimensions survive the settings Save and reopen flow", () =>
+            {
+                var oldSettings = SettingsWindow.AppSettings;
+                using var settingsScope = (IDisposable)typeof(SettingsManager).GetMethod("UseSettingsFileForTesting", BindingFlags.NonPublic | BindingFlags.Static)
+                    .Invoke(null, new object[] { Path.Combine(TempDir, "settings-roundtrip.json") });
+                var owner = new System.Windows.Window();
+                app.MainWindow = owner;
+                new System.Windows.Interop.WindowInteropHelper(owner).EnsureHandle();
+                SettingsWindow editing = null;
+                PhotoBoothPage page = null;
+                string saved = null;
+                try
+                {
+                    SettingsWindow.AppSettings = new AppSettings { PrintOrientation = "Альбом", PhotoCount = 1, PhotoProcessingMode = ImageProcessingMode.Crop };
+                    Assert(SettingsManager.SaveSettings(SettingsWindow.AppSettings), "Cannot create isolated settings file");
+                    editing = new SettingsWindow();
+                    Assert(Field<TextBox>(editing, "txtPhotoOutputWidth").Text == "1800", "Test must start from landscape");
+                    Field<TextBox>(editing, "txtPhotoOutputWidth").Text = "1200";
+                    Field<TextBox>(editing, "txtPhotoOutputHeight").Text = "1800";
+                    Assert(Field<ComboBox>(editing, "cbPhotoOutputOrientation").SelectedValue?.ToString() == "Dimensions", "Manual dimensions still follow the landscape printer");
+                    editing.Opacity = 0;
+                    editing.ShowInTaskbar = false;
+                    editing.ShowActivated = false;
+                    editing.Left = editing.Top = -10000;
+                    var saving = editing;
+                    editing.Dispatcher.BeginInvoke(new Action(() => Call(saving, "BtnSave_Click", null, new RoutedEventArgs())), DispatcherPriority.ApplicationIdle);
+                    Assert(editing.ShowDialog() == true, "Settings Save did not report success to the main window");
+                    editing = null;
+                    SettingsWindow.AppSettings = SettingsManager.LoadSettings();
+                    Assert(SettingsWindow.AppSettings.PhotoOutputWidth == 1200 && SettingsWindow.AppSettings.PhotoOutputHeight == 1800 && SettingsWindow.AppSettings.PrintOrientation == "Альбом", "Saved dimensions were swapped by printer orientation");
+                    editing = new SettingsWindow();
+                    Assert(Field<TextBox>(editing, "txtPhotoOutputWidth").Text == "1200" && Field<TextBox>(editing, "txtPhotoOutputHeight").Text == "1800", "Reopening settings lost portrait dimensions");
+                    Field<TextBox>(editing, "txtPhotoOutputWidth").Text = "1800";
+                    Field<TextBox>(editing, "txtPhotoOutputHeight").Text = "1200";
+                    Call(editing, "ApplyPhotoOutputSettings");
+                    editing.Close();
+                    editing = null;
+                    Assert(SettingsWindow.AppSettings.PhotoOutputWidth == 1200 && SettingsManager.LoadSettings().PhotoOutputWidth == 1200, "Cancel leaked draft changes into memory or disk");
+                    var persisted = SettingsManager.LoadSettings();
+                    page = PhotoPage(fixture);
+                    SettingsWindow.AppSettings = persisted;
+                    Photos(page).Add(new Mat(360, 640, MatType.CV_8UC3, new Scalar(30, 90, 150)));
+                    Call(page, "ProcessPhotos");
+                    saved = Field<string>(page, "_finalImagePath");
+                    using var jpeg = Cv2.ImRead(saved);
+                    Assert(jpeg.Width == 1200 && jpeg.Height == 1800, "Actual saved JPEG did not use reopened settings");
+                }
+                finally
+                {
+                    editing?.Close();
+                    if (saved != null) File.Delete(saved);
+                    page?.SuspendCamera();
+                    owner.Close();
+                    SettingsWindow.AppSettings = oldSettings;
+                }
+            });
+            Test("Changing output settings rebuilds the currently displayed result from retained originals", () =>
+            {
+                var page = PhotoPage(fixture);
+                SettingsWindow.AppSettings.PhotoCount = 1;
+                SettingsWindow.AppSettings.PrintOrientation = "Альбом";
+                Photos(page).Add(new Mat(360, 640, MatType.CV_8UC3, new Scalar(30, 90, 150)));
+                string first = null, second = null;
+                try
+                {
+                    Call(page, "ProcessPhotos");
+                    first = Field<string>(page, "_finalImagePath");
+                    page.SuspendForSettingsAsync().GetAwaiter().GetResult();
+                    Assert(Photos(page).Count == 1, "Opening settings discarded the originals needed for a new crop");
+                    SettingsWindow.AppSettings.PhotoOutputOrientation = "Dimensions";
+                    SettingsWindow.AppSettings.PhotoOutputWidth = 1200;
+                    SettingsWindow.AppSettings.PhotoOutputHeight = 1800;
+                    Call(page, "ApplySavedPhotoSettings");
+                    second = Field<string>(page, "_finalImagePath");
+                    var displayed = (System.Windows.Media.Imaging.BitmapSource)Field<System.Windows.Controls.Image>(page, "imgResult").Source;
+                    Assert(displayed.PixelWidth == 1200 && displayed.PixelHeight == 1800 && first != second && File.Exists(first), "Displayed result stayed stale or overwrote the original file");
+                    using var jpeg = Cv2.ImRead(second);
+                    Assert(jpeg.Width == 1200 && jpeg.Height == 1800, "Rebuilt JPEG stayed landscape");
+                    Call(page, "ApplySavedPhotoSettings");
+                    Assert(Field<string>(page, "_finalImagePath") == second, "Unchanged settings created another result");
+                }
+                finally
+                {
+                    if (first != null) File.Delete(first);
+                    if (second != null) File.Delete(second);
+                    page.SuspendCamera();
+                }
+            });
             Test("Landscape printing produces a landscape saved photo with older settings", () =>
             {
                 var page = PhotoPage(fixture);

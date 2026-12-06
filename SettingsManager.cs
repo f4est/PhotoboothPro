@@ -12,7 +12,23 @@ namespace UnifiedPhotoBooth
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "UnifiedPhotoBooth");
             
-        private static readonly string SettingsFilePath = Path.Combine(SettingsFolder, "settings.json");
+        private static readonly string DefaultSettingsFilePath = Path.Combine(SettingsFolder, "settings.json");
+        private static string _testSettingsFile;
+        private static string SettingsFilePath => _testSettingsFile ?? DefaultSettingsFilePath;
+
+        internal static IDisposable UseSettingsFileForTesting(string filePath)
+        {
+            var previous = _testSettingsFile;
+            _testSettingsFile = Path.GetFullPath(filePath);
+            return new SettingsFileScope(() => _testSettingsFile = previous);
+        }
+
+        private sealed class SettingsFileScope : IDisposable
+        {
+            private readonly Action _restore;
+            public SettingsFileScope(Action restore) => _restore = restore;
+            public void Dispose() => _restore();
+        }
         
         // Метод для сохранения настроек
         public static bool SaveSettings(AppSettings settings)
@@ -25,9 +41,10 @@ namespace UnifiedPhotoBooth
                 System.Diagnostics.Debug.WriteLine($"Сохранение настроек. Индекс камеры: {settings.CameraIndex}");
                 
                 // Создаем директорию, если она не существует
-                if (!Directory.Exists(SettingsFolder))
+                string folder = Path.GetDirectoryName(SettingsFilePath);
+                if (!Directory.Exists(folder))
                 {
-                    Directory.CreateDirectory(SettingsFolder);
+                    Directory.CreateDirectory(folder);
                     System.Diagnostics.Debug.WriteLine($"Создана директория для настроек: {SettingsFolder}");
                 }
                 
