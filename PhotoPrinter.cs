@@ -14,6 +14,7 @@ namespace UnifiedPhotoBooth
         public double Width { get; set; }
         public double Height { get; set; }
         public Rect ImageableArea { get; set; }
+        public bool RotateImage { get; set; }
     }
 
     internal static class PhotoPrinter
@@ -23,8 +24,6 @@ namespace UnifiedPhotoBooth
             var baseline = queue.UserPrintTicket ?? queue.DefaultPrintTicket ?? new PrintTicket();
             var requested = baseline.Clone();
             PhotoPrintSettings.Apply(requested, settings, imageWidth, imageHeight);
-            double expectedShort = Math.Min(requested.PageMediaSize.Width ?? 384, requested.PageMediaSize.Height ?? 576);
-            double expectedLong = Math.Max(requested.PageMediaSize.Width ?? 384, requested.PageMediaSize.Height ?? 576);
             bool landscape = settings.PrintOrientation == "Альбом" ||
                 (settings.PrintOrientation != "Портрет" && imageWidth > imageHeight);
             var ticket = queue.MergeAndValidatePrintTicket(baseline, requested).ValidatedPrintTicket;
@@ -41,19 +40,17 @@ namespace UnifiedPhotoBooth
                     ? PageOrientation.Portrait : PageOrientation.Landscape;
                 ticket = queue.MergeAndValidatePrintTicket(baseline, ticket).ValidatedPrintTicket;
                 capabilities = queue.GetPrintCapabilities(ticket);
-                width = capabilities.OrientedPageMediaWidth ?? ticket.PageMediaSize.Width ?? 0;
-                height = capabilities.OrientedPageMediaHeight ?? ticket.PageMediaSize.Height ?? 0;
+                width = capabilities.OrientedPageMediaWidth ?? ticket.PageMediaSize?.Width ?? 0;
+                height = capabilities.OrientedPageMediaHeight ?? ticket.PageMediaSize?.Height ?? 0;
             }
-            const double tolerance = 6 * 96.0 / 25.4; // Allow a photo driver's borderless overscan.
-            if (Math.Abs(Math.Min(width, height) - expectedShort) > tolerance ||
-                Math.Abs(Math.Max(width, height) - expectedLong) > tolerance)
-                throw new InvalidOperationException("Драйвер заменил выбранный размер бумаги другим. Проверьте формат в свойствах принтера и настройках приложения; задание не отправлено.");
-            if ((width > height) != landscape && Math.Abs(width - height) > 1)
-                throw new InvalidOperationException("Драйвер не применил выбранную ориентацию. Проверьте свойства принтера; задание не отправлено.");
+            if (width <= 0 || height <= 0) throw new InvalidOperationException("Драйвер не сообщил размер страницы для печати.");
+            // A substituted paper size is valid: lay out the photo on the page the driver
+            // actually accepted. If the driver also fixes orientation, rotate the visual.
             var area = capabilities.PageImageableArea;
             return new PreparedPhotoPrint
             {
                 Ticket = ticket, Width = width, Height = height,
+                RotateImage = (width > height) != landscape && Math.Abs(width - height) > 1,
                 ImageableArea = area == null ? new Rect(0, 0, width, height) :
                     new Rect(area.OriginWidth, area.OriginHeight, area.ExtentWidth, area.ExtentHeight)
             };
@@ -70,6 +67,7 @@ namespace UnifiedPhotoBooth
                 Stretch = settings.PrintStretchFull || settings.PrintProcessingMode == ImageProcessingMode.Stretch ? Stretch.Fill :
                     settings.PrintProcessingMode == ImageProcessingMode.Crop ? Stretch.UniformToFill : Stretch.Uniform
             };
+            if (print.RotateImage) photo.LayoutTransform = new RotateTransform(90);
             frame.Children.Add(photo);
             FixedPage.SetLeft(frame, area.X);
             FixedPage.SetTop(frame, area.Y);

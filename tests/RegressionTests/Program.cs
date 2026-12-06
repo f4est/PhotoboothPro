@@ -31,24 +31,29 @@ internal static class Program
                     using var queue = server.GetPrintQueue(name);
                     Console.WriteLine($"Printer: {queue.Name}, offline={queue.IsOffline}");
 
-                    foreach (string preset in new[] { "4x6", "PR 4x6", "6x8", "PR 4x6 x 2" })
-                    foreach (string orientation in new[] { "Портрет", "Альбом" })
+                    foreach (string preset in new[] { "4x6", "PR 4x6", "6x8", "PR 4x6 x 2", "Custom" })
+                    foreach (string orientation in new[] { "Портрет", "Альбом", "Авто" })
                     {
-                        var settings = new AppSettings { PaperPreset = preset, PrintOrientation = orientation };
-                        try
-                        {
-                            var printer = typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.PhotoPrinter");
-                            var prepared = printer.GetMethod("Prepare").Invoke(null, new object[] { queue, settings, 1800, 1200 });
-                            var type = prepared.GetType();
-                            double width = (double)type.GetProperty("Width").GetValue(prepared);
-                            double height = (double)type.GetProperty("Height").GetValue(prepared);
-                            Assert((width > height) == (orientation == "Альбом"), "Driver page has the wrong orientation");
-                            Console.WriteLine($"  {preset} {orientation}: accepted, page={width:F1}x{height:F1}");
-                        }
-                        catch (TargetInvocationException ex) when (ex.InnerException is InvalidOperationException)
-                        {
-                            Console.WriteLine($"  {preset} {orientation}: rejected before printing: {ex.InnerException.Message}");
-                        }
+                        var settings = new AppSettings { PaperPreset = preset, PrintOrientation = orientation, PrintWidth = 21, PrintHeight = 29.7 };
+                        var printer = typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.PhotoPrinter");
+                        var prepared = printer.GetMethod("Prepare").Invoke(null, new object[] { queue, settings, 1800, 1200 });
+                        var type = prepared.GetType();
+                        double width = (double)type.GetProperty("Width").GetValue(prepared);
+                        double height = (double)type.GetProperty("Height").GetValue(prepared);
+                        bool rotated = (bool)type.GetProperty("RotateImage").GetValue(prepared);
+                        Assert(width > 0 && height > 0, "Driver page has invalid dimensions");
+                        Assert(((width > height) != rotated) == (orientation != "Портрет"), "Driver page and photo rotation have the wrong orientation");
+                        var bitmap = System.Windows.Media.Imaging.BitmapSource.Create(2, 2, 96, 96,
+                            System.Windows.Media.PixelFormats.Bgr24, null, new byte[] { 30, 90, 150, 30, 90, 150, 30, 90, 150, 30, 90, 150 }, 6);
+                        var page = (System.Windows.Documents.FixedPage)printer.GetMethod("CreatePage").Invoke(null, new object[] { bitmap, prepared, settings });
+                        string xps = Path.Combine(TempDir, $"{name}-{preset.Replace(' ', '_')}-{orientation}.xps");
+                        using (var output = new System.Windows.Xps.Packaging.XpsDocument(xps, FileAccess.Write))
+                            System.Windows.Xps.Packaging.XpsDocument.CreateXpsDocumentWriter(output).Write(page, (System.Printing.PrintTicket)type.GetProperty("Ticket").GetValue(prepared));
+                        using var read = new System.Windows.Xps.Packaging.XpsDocument(xps, FileAccess.Read);
+                        var paginator = read.GetFixedDocumentSequence().DocumentPaginator;
+                        paginator.ComputePageCount();
+                        Assert(paginator.PageCount == 1, "Adapted print document has more than one page");
+                        Console.WriteLine($"  {preset} {orientation}: adapted, page={width:F1}x{height:F1}, rotated={rotated}, XPS=1 page");
                     }
                 }
                 Console.WriteLine("No print jobs submitted.");
@@ -270,6 +275,33 @@ internal static class Program
                     var pixel = new byte[4];
                     rendered.CopyPixels(new Int32Rect(300, 200, 1, 1), pixel, 4, 0);
                     Assert(pixel[3] > 0 && pixel.Take(3).Any(channel => channel < 240), "Serialized print page lost the photo");
+                }
+            });
+            Test("A driver with fixed orientation prints the rotated photo across its accepted page", () =>
+            {
+                var assembly = typeof(PhotoBoothPage).Assembly;
+                var preparedType = assembly.GetType("UnifiedPhotoBooth.PreparedPhotoPrint");
+                var printer = assembly.GetType("UnifiedPhotoBooth.PhotoPrinter");
+                using var source = new Mat(200, 400, MatType.CV_8UC3, new Scalar(20, 40, 180));
+                Cv2.Rectangle(source, new OpenCvSharp.Rect(200, 0, 200, 200), new Scalar(180, 40, 20), -1);
+                var bitmap = OpenCvSharp.WpfExtensions.BitmapSourceConverter.ToBitmapSource(source);
+                foreach (var mode in new[] { ImageProcessingMode.Crop, ImageProcessingMode.Scale, ImageProcessingMode.Stretch })
+                foreach (bool borderless in new[] { false, true })
+                {
+                    var prepared = Activator.CreateInstance(preparedType);
+                    preparedType.GetProperty("Width").SetValue(prepared, 200.0);
+                    preparedType.GetProperty("Height").SetValue(prepared, 400.0);
+                    preparedType.GetProperty("ImageableArea").SetValue(prepared, new System.Windows.Rect(0, 0, 200, 400));
+                    preparedType.GetProperty("RotateImage").SetValue(prepared, true);
+                    var page = (System.Windows.Documents.FixedPage)printer.GetMethod("CreatePage").Invoke(null,
+                        new object[] { bitmap, prepared, new AppSettings { PrintProcessingMode = mode, PrintStretchFull = borderless } });
+                    var rendered = new System.Windows.Media.Imaging.RenderTargetBitmap(200, 400, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+                    rendered.Render(page);
+                    var top = new byte[4]; var bottom = new byte[4];
+                    rendered.CopyPixels(new Int32Rect(100, 100, 1, 1), top, 4, 0);
+                    rendered.CopyPixels(new Int32Rect(100, 300, 1, 1), bottom, 4, 0);
+                    Assert(top[3] == 255 && bottom[3] == 255 && Math.Abs(top[2] - bottom[2]) > 100,
+                        "Photo bands were not rotated into the fixed driver page");
                 }
             });
             Test("Manually entered portrait dimensions survive the settings Save and reopen flow", () =>
