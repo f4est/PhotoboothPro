@@ -118,20 +118,7 @@ namespace UnifiedPhotoBooth
         
         private string GetEventNameById(string eventId)
         {
-            try
-            {
-                var events = _driveService.ListEvents();
-                foreach (var evt in events)
-                {
-                    if (evt.Value == eventId)
-                    {
-                        return evt.Key;
-                    }
-                }
-            }
-            catch { }
-            
-            return "Неизвестное событие";
+            return _driveService.GetCachedEventName(eventId) ?? "Неизвестное событие";
         }
         
         private async void VideoBoothPage_Loaded(object sender, RoutedEventArgs e)
@@ -993,6 +980,7 @@ namespace UnifiedPhotoBooth
                 {
                     File.Copy(_recordingFilePath, localVideoPath, true);
                     _recordingFilePath = localVideoPath;
+                    LocalMediaCatalog.Remember(localVideoPath, _eventFolderId);
                     System.Diagnostics.Debug.WriteLine($"Видео сохранено локально: {localVideoPath}");
                 }
             }
@@ -1257,7 +1245,7 @@ namespace UnifiedPhotoBooth
                             System.Diagnostics.Debug.WriteLine($"FFmpeg fallback mux log: {err2}");
                             if (p2.ExitCode != 0 || !File.Exists(outputPath) || new FileInfo(outputPath).Length == 0)
                             {
-                                throw new Exception("Не удалось объединить видео и аудио с помощью FFmpeg");
+                                throw new Exception($"Не удалось объединить видео и аудио с помощью FFmpeg: {err2}");
                             }
                         }
                     }
@@ -1414,20 +1402,23 @@ namespace UnifiedPhotoBooth
                 return;
             }
             
+            string recordingPath = _recordingFilePath;
             try
             {
                 ShowStatus("Загрузка видео", "Пожалуйста, подождите...");
                 
                 // Отключаем кнопки на время загрузки
-                btnReset.IsEnabled = false;
+                btnReset.IsEnabled = true;
                 btnShare.IsEnabled = false;
                 btnPlayPause.IsEnabled = false;
                 btnTogglePreview.IsEnabled = false;
                 
                 // Загружаем видео в Google Drive
                 string folderName = $"VideoBooth_{System.DateTime.Now:yyyyMMdd_HHmmss}";
-                var result = await _driveService.UploadVideoAsync(_recordingFilePath, folderName, _eventFolderId, false, _lastUniversalFolderId);
+                var result = await _driveService.UploadVideoAsync(recordingPath, folderName, _eventFolderId, false, _lastUniversalFolderId);
                 
+                using var qrCode = result.QrCode;
+                if (!IsLoaded || _recordingFilePath != recordingPath) return;
                 // Сохраняем ID папки для возможного повторного использования
                 _lastUniversalFolderId = result.FolderId;
                 

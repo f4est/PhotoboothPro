@@ -30,15 +30,26 @@ namespace UnifiedPhotoBooth
         private const string UNIVERSAL_FOLDER_ID = "1FR92J38OPdLZoCaKKZ6lW7EucdGtG624";
 
         private DriveService _driveService;
-        private bool _isOnline;
-        private const string _offlineEventsFile = "offline_events.txt";
+        private volatile bool _isOnline;
+        private readonly LocalEventStore _events;
+        private readonly Func<bool> _connectionProbe;
         
         // Публичное свойство для проверки наличия интернета
         public bool IsOnline => _isOnline;
 
-        public GoogleDriveService()
+        public GoogleDriveService() : this(null, null) { }
+
+        internal GoogleDriveService(Func<bool> connectionProbe, string localStateDirectory)
         {
+            _events = new LocalEventStore(localStateDirectory);
+            _connectionProbe = connectionProbe;
             InitializeService();
+        }
+
+        public string GetCachedEventName(string eventId)
+        {
+            foreach (var item in _events.Load()) if (item.Value == eventId) return item.Key;
+            return null;
         }
 
         private void InitializeService()
@@ -46,13 +57,13 @@ namespace UnifiedPhotoBooth
             try
             {
                 // Проверяем наличие интернета
-                _isOnline = CheckForInternetConnection();
+                _isOnline = (_connectionProbe ?? CheckForInternetConnection)();
 
                 if (_isOnline)
                 {
                     string[] scopes = { DriveService.Scope.Drive };
                     string applicationName = "PhotoBooth Application";
-                    string credentialsPath = "photoboothproject-459010-c725b2899f7f.json";
+                    string credentialsPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, SERVICE_ACCOUNT_FILE);
 
                     // Проверяем, существует ли файл с учетными данными
                     if (!System.IO.File.Exists(credentialsPath))
@@ -75,6 +86,7 @@ namespace UnifiedPhotoBooth
                         HttpClientInitializer = credential,
                         ApplicationName = applicationName,
                     });
+                    _driveService.HttpClient.Timeout = TimeSpan.FromSeconds(30);
                 }
             }
             catch
@@ -104,90 +116,33 @@ namespace UnifiedPhotoBooth
         // Получение списка событий
         public Dictionary<string, string> ListEvents()
         {
-            var events = new Dictionary<string, string>();
-
-            try
+            var events = _events.Load();
+            if (_isOnline && _driveService != null)
             {
-                if (_isOnline)
+                try
                 {
-                    // Пытаемся получить только события из папки Events в Google Drive
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                     var request = _driveService.Files.List();
                     request.Q = $"'{EVENTS_FOLDER_ID}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false";
-                    request.Fields = "files(id, name)";
-
-                    var result = request.Execute();
-                    if (result.Files != null)
+                    request.Fields = "files(id, name), nextPageToken";
+                    request.PageSize = 1000;
+                    do
                     {
-                        foreach (var file in result.Files)
-                        {
-                            events.Add(file.Name, file.Id);
-                        }
-                    }
+                        var result = Task.Run(() => request.ExecuteAsync(timeout.Token)).GetAwaiter().GetResult();
+                        if (result.Files != null) foreach (var file in result.Files) events[file.Name] = file.Id;
+                        request.PageToken = result.NextPageToken;
+                    } while (!string.IsNullOrEmpty(request.PageToken));
                 }
-                else
-                {
-                    // В офлайн режиме загружаем события из локального файла
-                    LoadOfflineEvents(events);
-                }
+                catch { _isOnline = false; }
             }
-            catch
+            if (events.Count == 0)
             {
-                // В случае ошибки переходим в офлайн-режим
-                _isOnline = false;
-                LoadOfflineEvents(events);
+                events["Локальное событие"] = "local_" + Guid.NewGuid().ToString("N");
             }
-
+            _events.Remember(events);
             return events;
         }
 
-        // Загрузка списка событий из локального файла
-        private void LoadOfflineEvents(Dictionary<string, string> events)
-        {
-            try
-            {
-                if (System.IO.File.Exists(_offlineEventsFile))
-                {
-                    var lines = System.IO.File.ReadAllLines(_offlineEventsFile);
-                    foreach (var line in lines)
-                    {
-                        var parts = line.Split('|');
-                        if (parts.Length == 2)
-                        {
-                            events.Add(parts[0], parts[1]);
-                        }
-                    }
-                }
-
-                // Если нет событий, добавляем одно локальное
-                if (events.Count == 0)
-                {
-                    string localEventId = Guid.NewGuid().ToString();
-                    events.Add("Локальное событие", localEventId);
-                    SaveOfflineEvent("Локальное событие", localEventId);
-                }
-            }
-            catch
-            {
-                // В случае ошибки добавляем базовое локальное событие
-                string localEventId = Guid.NewGuid().ToString();
-                events.Add("Локальное событие", localEventId);
-            }
-        }
-
-        // Сохранение события в локальный файл
-        private void SaveOfflineEvent(string eventName, string eventId)
-        {
-            try
-            {
-                System.IO.File.AppendAllText(_offlineEventsFile, $"{eventName}|{eventId}\n");
-            }
-            catch
-            {
-                // Игнорируем ошибки записи
-            }
-        }
-
-        // Создание нового события
         public string CreateEvent(string eventName)
         {
             if (_isOnline)
@@ -204,8 +159,9 @@ namespace UnifiedPhotoBooth
 
                     var request = _driveService.Files.Create(fileMetadata);
                     request.Fields = "id";
-                    var file = request.Execute();
-                    
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    var file = Task.Run(() => request.ExecuteAsync(timeout.Token)).GetAwaiter().GetResult();
+                    _events.Remember(new Dictionary<string, string> { [eventName] = file.Id });
                     return file.Id;
                 }
                 catch
@@ -216,8 +172,8 @@ namespace UnifiedPhotoBooth
             }
 
             // Создаем локальное событие
-            string localEventId = Guid.NewGuid().ToString();
-            SaveOfflineEvent(eventName, localEventId);
+            string localEventId = "local_" + Guid.NewGuid().ToString("N");
+            _events.Remember(new Dictionary<string, string> { [eventName] = localEventId });
             return localEventId;
         }
 
@@ -285,7 +241,7 @@ namespace UnifiedPhotoBooth
                 }
                 
                 // Также копируем файл в общую папку события, если она задана
-                if (!string.IsNullOrEmpty(eventFolderId))
+                if (!string.IsNullOrEmpty(eventFolderId) && !LocalMediaCatalog.IsLocalEvent(eventFolderId))
                 {
                     var eventFileMetadata = new Google.Apis.Drive.v3.Data.File()
                     {
@@ -330,6 +286,7 @@ namespace UnifiedPhotoBooth
             }
             catch (Exception ex)
             {
+                _isOnline = false;
                 throw new IOException("Не удалось загрузить файл в Google Drive. Локальный файл сохранён.", ex);
             }
         }
@@ -398,7 +355,7 @@ namespace UnifiedPhotoBooth
                 }
                 
                 // Также копируем файл в общую папку события, если она задана
-                if (!string.IsNullOrEmpty(eventFolderId))
+                if (!string.IsNullOrEmpty(eventFolderId) && !LocalMediaCatalog.IsLocalEvent(eventFolderId))
                 {
                     var eventFileMetadata = new Google.Apis.Drive.v3.Data.File()
                     {
@@ -443,180 +400,12 @@ namespace UnifiedPhotoBooth
             }
             catch (Exception ex)
             {
+                _isOnline = false;
                 throw new IOException("Не удалось загрузить файл в Google Drive. Локальный файл сохранён.", ex);
             }
         }
 
         // Загрузка файла в Google Drive
-        private async Task<UploadResult> UploadFileToGoogleDriveAsync(string filePath, string fileName, string folderName, string eventFolderId, bool isPublic, string universalFolderId)
-        {
-            // Создаем идентификатор файла для отслеживания успешной загрузки
-            string fileId = null;
-            string folderId = null;
-            
-            try {
-                // Загрузка в папку события, если eventFolderId указан
-                if (!string.IsNullOrEmpty(eventFolderId))
-                {
-                    var eventFileMetadata = new Google.Apis.Drive.v3.Data.File()
-                    {
-                        Name = fileName,
-                        Parents = new List<string> { eventFolderId }
-                    };
-                    
-                    using (var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                    {
-                        var eventUploadRequest = _driveService.Files.Create(eventFileMetadata, stream, "");
-                        eventUploadRequest.Fields = "id, webContentLink";
-                        CheckUpload(await Task.Run(() => eventUploadRequest.Upload()));
-                        
-                        // Сохраняем идентификатор файла для возможного удаления при ошибке
-                        fileId = eventUploadRequest.ResponseBody.Id;
-                    }
-                }
-                
-                // Создаем индивидуальную папку в Universal Videos для этого файла
-                var individualFolderMetadata = new Google.Apis.Drive.v3.Data.File()
-                {
-                    Name = folderName,
-                    MimeType = "application/vnd.google-apps.folder",
-                    Parents = new List<string> { UNIVERSAL_FOLDER_ID }
-                };
-                
-                var folderRequest = _driveService.Files.Create(individualFolderMetadata);
-                folderRequest.Fields = "id";
-                var folder = await Task.Run(() => folderRequest.Execute());
-                folderId = folder.Id;
-                
-                // Загружаем файл в индивидуальную папку
-                var fileMetadataUpload = new Google.Apis.Drive.v3.Data.File()
-                {
-                    Name = fileName,
-                    Parents = new List<string> { folderId }
-                };
-                
-                string universalFileId;
-                using (var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                {
-                    var uploadRequest = _driveService.Files.Create(fileMetadataUpload, stream, "");
-                    uploadRequest.Fields = "id, webContentLink";
-                    CheckUpload(await Task.Run(() => uploadRequest.Upload()));
-                    
-                    var uploadedFile = uploadRequest.ResponseBody;
-                    universalFileId = uploadedFile.Id;
-                    
-                    // Если файл должен быть публичным, установим соответствующие разрешения
-                    if (isPublic)
-                    {
-                        var permissionRequest = _driveService.Permissions.Create(
-                            new Google.Apis.Drive.v3.Data.Permission()
-                            {
-                                Type = "anyone",
-                                Role = "reader"
-                            },
-                            uploadedFile.Id);
-                        await Task.Run(() => permissionRequest.Execute());
-                    }
-                    
-                    // Создаем ссылку для QR-кода
-                    string qrUrl = $"https://drive.google.com/file/d/{uploadedFile.Id}/view";
-                    Bitmap qrCode = GenerateQrCode(qrUrl);
-                    
-                    // Сохранение QR-кода в файл
-                    string qrFilePath = SaveQrCodeToFile(qrCode, filePath, fileName);
-                    
-                    // Возвращаем результат загрузки
-                    return new UploadResult
-                    {
-                        FileId = uploadedFile.Id,
-                        FolderId = folderId,
-                        QrCode = qrCode,
-                        Url = qrUrl
-                    };
-                }
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Ошибка при загрузке в Google Drive: {ex.Message}");
-                
-                // Попытка очистить ресурсы при ошибке
-                if (!string.IsNullOrEmpty(fileId))
-                {
-                    try
-                    {
-                        await Task.Run(() => _driveService.Files.Delete(fileId).Execute());
-                    }
-                    catch { /* Игнорируем ошибки при очистке */ }
-                }
-                
-                if (!string.IsNullOrEmpty(folderId))
-                {
-                    try
-                    {
-                        await Task.Run(() => _driveService.Files.Delete(folderId).Execute());
-                    }
-                    catch { /* Игнорируем ошибки при очистке */ }
-                }
-                
-                throw; // Пробрасываем исключение дальше
-            }
-        }
-
-        // Сохранение файла локально
-        private async Task<UploadResult> SaveLocalFileAsync(string filePath, string folderName)
-        {
-            try
-            {
-                // Создаем директорию для локального хранения, если она еще не существует
-                string localStorageDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "LocalStorage");
-                string eventDir = Path.Combine(localStorageDir, folderName);
-                
-                if (!Directory.Exists(localStorageDir))
-                    Directory.CreateDirectory(localStorageDir);
-                
-                if (!Directory.Exists(eventDir))
-                    Directory.CreateDirectory(eventDir);
-                
-                // Копируем файл в локальное хранилище
-                string fileName = Path.GetFileName(filePath);
-                string targetPath = Path.Combine(eventDir, fileName);
-                
-                await Task.Run(() => System.IO.File.Copy(filePath, targetPath, true));
-                
-                // Создаем QR-код, ведущий на Google Drive (даже в офлайн режиме)
-                // Используем универсальную папку Google Drive
-                string googleDriveUrl = $"https://drive.google.com/drive/folders/{UNIVERSAL_FOLDER_ID}";
-                Bitmap qrCode = GenerateQrCode(googleDriveUrl);
-                
-                // Сохранение QR-кода в файл
-                string qrFilePath = SaveQrCodeToFile(qrCode, filePath, fileName);
-                
-                // Возвращаем результат с URL Google Drive
-                return new UploadResult
-                {
-                    FileId = Guid.NewGuid().ToString(),
-                    FolderId = UNIVERSAL_FOLDER_ID,
-                    QrCode = qrCode,
-                    Url = googleDriveUrl
-                };
-            }
-            catch
-            {
-                // В случае ошибки создаем QR-код, ведущий на Google Drive
-                string googleDriveUrl = $"https://drive.google.com/drive/folders/{UNIVERSAL_FOLDER_ID}";
-                Bitmap qrCode = GenerateQrCode(googleDriveUrl);
-                
-                return new UploadResult
-                {
-                    FileId = Guid.NewGuid().ToString(),
-                    FolderId = UNIVERSAL_FOLDER_ID,
-                    QrCode = qrCode,
-                    Url = googleDriveUrl
-                };
-            }
-        }
-
-        // Генерация QR-кода
         private static void CheckUpload(Google.Apis.Upload.IUploadProgress progress)
         {
             if (progress.Status != Google.Apis.Upload.UploadStatus.Completed)
@@ -708,7 +497,7 @@ namespace UnifiedPhotoBooth
         {
             var files = new List<EventFileInfo>();
             
-            if (!_isOnline || _driveService == null)
+            if (!_isOnline || _driveService == null || LocalMediaCatalog.IsLocalEvent(eventFolderId))
             {
                 return files;
             }
@@ -721,7 +510,8 @@ namespace UnifiedPhotoBooth
                 listRequest.Fields = "files(id,name,mimeType,createdTime,webContentLink,thumbnailLink)";
                 listRequest.OrderBy = "createdTime desc";
                 
-                var fileList = await Task.Run(() => listRequest.Execute());
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                var fileList = await listRequest.ExecuteAsync(timeout.Token);
                 
                 foreach (var file in fileList.Files)
                 {
@@ -742,6 +532,7 @@ namespace UnifiedPhotoBooth
             }
             catch (Exception ex)
             {
+                _isOnline = false;
                 System.Diagnostics.Debug.WriteLine($"Ошибка при получении файлов события: {ex.Message}");
             }
             

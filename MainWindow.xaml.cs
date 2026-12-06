@@ -249,7 +249,7 @@ namespace UnifiedPhotoBooth
                     }
                 }
                 
-                NavigateTo(() => new GalleryPage(eventFolderId));
+                NavigateTo(() => new GalleryPage(eventFolderId, _driveService));
             }
             catch (Exception ex)
             {

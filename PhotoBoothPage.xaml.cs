@@ -81,20 +81,7 @@ namespace UnifiedPhotoBooth
         
         private string GetEventNameById(string eventId)
         {
-            try
-            {
-                var events = _driveService.ListEvents();
-                foreach (var evt in events)
-                {
-                    if (evt.Value == eventId)
-                    {
-                        return evt.Key;
-                    }
-                }
-            }
-            catch { }
-            
-            return "Неизвестное событие";
+            return _driveService.GetCachedEventName(eventId) ?? "Неизвестное событие";
         }
         
         private async void PhotoBoothPage_Loaded(object sender, RoutedEventArgs e)
@@ -471,9 +458,9 @@ namespace UnifiedPhotoBooth
                 ShowStatus("Загрузка фото", "Пожалуйста, подождите...");
                 
                 // Отключаем кнопки на время загрузки
-                btnReset.IsEnabled = false;
+                btnReset.IsEnabled = true;
                 btnShare.IsEnabled = false;
-                btnPrint.IsEnabled = false;
+                btnPrint.IsEnabled = true;
                 
                 // Загружаем фото в Google Drive
                 string folderName = $"PhotoBooth_{System.DateTime.Now:yyyyMMdd_HHmmss}";
@@ -540,136 +527,8 @@ namespace UnifiedPhotoBooth
         
         private void DirectPrint(string imagePath)
         {
-            try
-            {
-                // Проверяем, выбран ли принтер в настройках
-                if (string.IsNullOrEmpty(SettingsWindow.AppSettings.SelectedPrinter))
-                {
-                    MessageBox.Show("В настройках не выбран принтер. Пожалуйста, настройте принтер в настройках приложения.", 
-                                   "Предупреждение", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
-                }
-                
-                // Создаем объект печати
-                System.Windows.Controls.PrintDialog printDialog = new System.Windows.Controls.PrintDialog();
-                
-                // Устанавливаем принтер из настроек
-                printDialog.PrintQueue = new System.Printing.PrintQueue(new System.Printing.PrintServer(), SettingsWindow.AppSettings.SelectedPrinter);
-                
-                // Загружаем изображение
-                BitmapImage bitmapImage = new BitmapImage(new Uri(imagePath, UriKind.Absolute));
-                System.Windows.Controls.Image printImage = new System.Windows.Controls.Image();
-                printImage.Source = bitmapImage;
-                
-                // Настраиваем режим обработки печати из настроек
-                switch (SettingsWindow.AppSettings.PrintProcessingMode)
-                {
-                    case ImageProcessingMode.Stretch:
-                        printImage.Stretch = Stretch.Fill;
-                        break;
-                    case ImageProcessingMode.Crop:
-                        printImage.Stretch = Stretch.UniformToFill;
-                        break;
-                    case ImageProcessingMode.Scale:
-                        printImage.Stretch = Stretch.Uniform;
-                        break;
-                }
-                
-                // Настраиваем размер печати по выбранным настройкам
-                PhotoPrintSettings.Apply(printDialog.PrintTicket, SettingsWindow.AppSettings,
-                    bitmapImage.PixelWidth, bitmapImage.PixelHeight);
-                
-                // Подгоняем размеры визуала под страницу
-                var capabilities = printDialog.PrintQueue.GetPrintCapabilities(printDialog.PrintTicket);
-                double pageW = capabilities?.OrientedPageMediaWidth ?? printDialog.PrintableAreaWidth;
-                double pageH = capabilities?.OrientedPageMediaHeight ?? printDialog.PrintableAreaHeight;
-                double originX = capabilities?.PageImageableArea?.OriginWidth ?? 0;
-                double originY = capabilities?.PageImageableArea?.OriginHeight ?? 0;
-
-                if (SettingsWindow.AppSettings.PrintStretchFull)
-                {
-                    printImage.Stretch = Stretch.Fill;
-                    // Размещаем изображение с учётом не печатаемых полей, чтобы занять всю страницу
-                    printImage.Width = pageW;
-                    printImage.Height = pageH;
-                    printImage.Measure(new System.Windows.Size(pageW, pageH));
-                    printImage.Arrange(new System.Windows.Rect(-originX, -originY, pageW, pageH));
-                }
-                else
-                {
-                    // По умолчанию — в пределах printable area
-                    printImage.Measure(new System.Windows.Size(printDialog.PrintableAreaWidth, printDialog.PrintableAreaHeight));
-                    printImage.Arrange(new System.Windows.Rect(0, 0, printDialog.PrintableAreaWidth, printDialog.PrintableAreaHeight));
-                }
-
-                printDialog.PrintVisual(printImage, "Печать фотографии");
-                
-                ShowStatus("Печать", "Задание отправлено на печать");
-            }
-            catch (Exception ex)
-            {
-                throw new Exception($"Ошибка при печати: {ex.Message}", ex);
-            }
-        }
-        
-        private void PrintImage(System.Windows.Controls.PrintDialog printDialog, string imagePath)
-        {
-            try
-            {
-                // Загружаем изображение
-                BitmapImage bitmap = new BitmapImage(new Uri(imagePath));
-                
-                // Определяем ориентацию изображения
-                bool isImageVertical = bitmap.PixelHeight > bitmap.PixelWidth;
-                
-                // Получаем размеры страницы принтера
-                double printWidth = SettingsWindow.AppSettings.PrintWidth;
-                double printHeight = SettingsWindow.AppSettings.PrintHeight;
-                
-                // Создаем контейнер для изображения с учетом ориентации
-                System.Windows.Controls.Canvas canvas = new System.Windows.Controls.Canvas();
-                
-                // Задаем размеры для холста в зависимости от ориентации изображения
-                if (isImageVertical)
-                {
-                    // Если изображение вертикальное, используем вертикальную ориентацию бумаги
-                    canvas.Width = ConvertCmToPixels(Math.Min(printWidth, printHeight));
-                    canvas.Height = ConvertCmToPixels(Math.Max(printWidth, printHeight));
-                }
-                else
-                {
-                    // Если изображение горизонтальное, используем горизонтальную ориентацию бумаги
-                    canvas.Width = ConvertCmToPixels(Math.Max(printWidth, printHeight));
-                    canvas.Height = ConvertCmToPixels(Math.Min(printWidth, printHeight));
-                }
-                
-                canvas.Background = System.Windows.Media.Brushes.White;
-                
-                // Создаем изображение для печати
-                System.Windows.Controls.Image printImage = new System.Windows.Controls.Image();
-                printImage.Source = bitmap;
-                printImage.Width = canvas.Width;
-                printImage.Height = canvas.Height;
-                printImage.Stretch = Stretch.Uniform;
-                
-                // Добавляем изображение на холст
-                canvas.Children.Add(printImage);
-                
-                // Печать
-                printDialog.PrintVisual(canvas, "PhotoboothPro - Печать");
-            }
-            catch (Exception ex)
-            {
-                ShowError($"Ошибка при подготовке изображения для печати: {ex.Message}");
-            }
-        }
-        
-        private double ConvertCmToPixels(double cm)
-        {
-            // Разрешение экрана приблизительно 96 DPI
-            const double INCH_TO_CM = 2.54;
-            const double DPI = 96;
-            return cm * DPI / INCH_TO_CM;
+            PhotoPrinter.Print(imagePath, SettingsWindow.AppSettings);
+            ShowStatus("Печать", "Задание отправлено на печать");
         }
         
         private void ShowStatus(string status, string info)
@@ -960,6 +819,7 @@ namespace UnifiedPhotoBooth
             Directory.CreateDirectory(photosDir);
             string filePath = Path.Combine(photosDir, $"PhotoBooth_{DateTime.Now:yyyyMMdd_HHmmss_fff}_{Guid.NewGuid():N}.jpg");
             if (!Cv2.ImWrite(filePath, finalImage)) throw new IOException("Не удалось сохранить коллаж.");
+            LocalMediaCatalog.Remember(filePath, _eventFolderId);
             _finalImagePath = filePath;
         }
 

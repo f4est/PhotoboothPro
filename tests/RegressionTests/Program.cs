@@ -1,4 +1,4 @@
-﻿using System.Collections;
+using System.Collections;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -23,6 +23,37 @@ internal static class Program
         System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
         try
         {
+            if (args.Contains("--printer-check"))
+            {
+                using var server = new System.Printing.LocalPrintServer();
+                foreach (string name in new[] { "DS-RX1", "Microsoft XPS Document Writer" })
+                {
+                    using var queue = server.GetPrintQueue(name);
+                    Console.WriteLine($"Printer: {queue.Name}, offline={queue.IsOffline}");
+
+                    foreach (string preset in new[] { "4x6", "PR 4x6", "6x8", "PR 4x6 x 2" })
+                    foreach (string orientation in new[] { "Портрет", "Альбом" })
+                    {
+                        var settings = new AppSettings { PaperPreset = preset, PrintOrientation = orientation };
+                        try
+                        {
+                            var printer = typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.PhotoPrinter");
+                            var prepared = printer.GetMethod("Prepare").Invoke(null, new object[] { queue, settings, 1800, 1200 });
+                            var type = prepared.GetType();
+                            double width = (double)type.GetProperty("Width").GetValue(prepared);
+                            double height = (double)type.GetProperty("Height").GetValue(prepared);
+                            Assert((width > height) == (orientation == "Альбом"), "Driver page has the wrong orientation");
+                            Console.WriteLine($"  {preset} {orientation}: accepted, page={width:F1}x{height:F1}");
+                        }
+                        catch (TargetInvocationException ex) when (ex.InnerException is InvalidOperationException)
+                        {
+                            Console.WriteLine($"  {preset} {orientation}: rejected before printing: {ex.InnerException.Message}");
+                        }
+                    }
+                }
+                Console.WriteLine("No print jobs submitted.");
+                return 0;
+            }
             if (args.Contains("--settings-layout"))
             {
                 SettingsWindow.AppSettings = new AppSettings { PrintOrientation = "Альбом", PhotoCount = 1, PhotoProcessingMode = ImageProcessingMode.Crop };
@@ -147,6 +178,100 @@ internal static class Program
                 return 0;
             }
             string fixture = CreateVideo();
+            Test("Offline startup, event creation and reload use the real local service path", () =>
+            {
+                string state = Path.Combine(TempDir, "offline-events");
+                var service = CreateOfflineDrive(state);
+                var defaults = service.ListEvents();
+                Assert(!service.IsOnline && defaults.Count > 0, "Offline startup needs the cloud");
+                string id = service.CreateEvent("Тест | без сети");
+                var restarted = CreateOfflineDrive(state);
+                Assert(restarted.ListEvents()["Тест | без сети"] == id && restarted.GetCachedEventName(id) == "Тест | без сети", "Offline event was lost after restart");
+            });
+            Test("A failed cloud read falls back to the cached events within its deadline", () =>
+            {
+                var service = CreateOfflineDrive(Path.Combine(TempDir, "lost-connection"));
+                string id = service.CreateEvent("Сохранённое событие");
+                using var api = new Google.Apis.Drive.v3.DriveService(new Google.Apis.Services.BaseClientService.Initializer
+                {
+                    ApplicationName = "offline-regression", HttpClientFactory = new OfflineHttpFactory()
+                });
+                Set(service, "_driveService", api);
+                Set(service, "_isOnline", true);
+                var watch = Stopwatch.StartNew();
+                Assert(service.ListEvents()["Сохранённое событие"] == id && !service.IsOnline, "Lost connection discarded local events");
+                Assert(watch.Elapsed.TotalSeconds < 7, "Offline fallback exceeded its deadline");
+            });
+            Test("Offline photo and video are saved and remain visible in their event gallery", () =>
+            {
+                SettingsWindow.AppSettings = new AppSettings { PhotoCount = 1, PhotoProcessingMode = ImageProcessingMode.Crop };
+                var service = CreateOfflineDrive(Path.Combine(TempDir, "offline-media"));
+                string eventId = service.CreateEvent("Локальная съёмка");
+                var photo = new PhotoBoothPage(service, eventId);
+                var video = new VideoBoothPage(service, eventId);
+                string photoPath = null, videoPath = null;
+                try
+                {
+                    Photos(photo).Add(new Mat(360, 640, MatType.CV_8UC3, new Scalar(30, 90, 150)));
+                    Call(photo, "ProcessPhotos");
+                    photoPath = Field<string>(photo, "_finalImagePath");
+                    string audio = Path.Combine(TempDir, "offline-audio.wav");
+                    using (var wav = new NAudio.Wave.WaveFileWriter(audio, new NAudio.Wave.WaveFormat(44100, 16, 1)))
+                        wav.Write(new byte[88200], 0, 88200);
+                    string merged = Path.Combine(TempDir, "offline-video.mp4");
+                    Call(video, "MergeVideoAndAudio", fixture, audio, merged);
+                    Set(video, "_recordingFilePath", merged);
+                    Call(video, "SaveVideoLocally");
+                    videoPath = Field<string>(video, "_recordingFilePath");
+                    Assert(File.Exists(photoPath) && File.Exists(videoPath), "Offline media was not saved");
+                    using var check = new VideoCapture(videoPath);
+                    Assert(check.IsOpened() && check.Get(VideoCaptureProperties.FrameCount) > 0, "Offline FFmpeg output is not a readable video");
+                    var gallery = new GalleryPage(eventId, service);
+                    Call(gallery, "LoadGalleryItems");
+                    var cards = Field<System.Windows.Controls.Panel>(gallery, "galleryPanel").Children.OfType<Border>().ToList();
+                    Assert(cards.Count == 2, "Selected event hid offline media or mixed it with another event");
+                    Assert(!File.Exists(Path.ChangeExtension(photoPath, null) + "_qr.png"), "Offline save generated a misleading cloud QR");
+                }
+                finally
+                {
+                    photo.SuspendCamera();
+                    foreach (string path in new[] { photoPath, videoPath })
+                        if (path != null) { File.Delete(path); File.Delete(path + ".event.json"); }
+                }
+            });
+            Test("Prepared photo pages respect margins and serialize to a one-page XPS file", () =>
+            {
+                var assembly = typeof(PhotoBoothPage).Assembly;
+                var preparedType = assembly.GetType("UnifiedPhotoBooth.PreparedPhotoPrint");
+                var printer = assembly.GetType("UnifiedPhotoBooth.PhotoPrinter");
+                foreach (var size in new[] { new OpenCvSharp.Size(1200, 1800), new OpenCvSharp.Size(1800, 1200), new OpenCvSharp.Size(1600, 1600) })
+                foreach (var mode in new[] { ImageProcessingMode.Crop, ImageProcessingMode.Scale, ImageProcessingMode.Stretch })
+                {
+                    string jpeg = Path.Combine(TempDir, $"print-{size.Width}-{mode}.jpg");
+                    using (var pixels = new Mat(size.Height, size.Width, MatType.CV_8UC3, new Scalar(30, 90, 150))) Cv2.ImWrite(jpeg, pixels);
+                    var bitmap = new System.Windows.Media.Imaging.BitmapImage();
+                    bitmap.BeginInit(); bitmap.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad; bitmap.UriSource = new Uri(jpeg); bitmap.EndInit();
+                    var prepared = Activator.CreateInstance(preparedType);
+                    preparedType.GetProperty("Width").SetValue(prepared, 600.0);
+                    preparedType.GetProperty("Height").SetValue(prepared, 400.0);
+                    preparedType.GetProperty("ImageableArea").SetValue(prepared, new System.Windows.Rect(10, 15, 580, 370));
+                    var ticket = new System.Printing.PrintTicket { PageMediaSize = new System.Printing.PageMediaSize(600, 400) };
+                    var page = (System.Windows.Documents.FixedPage)printer.GetMethod("CreatePage").Invoke(null, new object[] { bitmap, prepared, new AppSettings { PrintProcessingMode = mode } });
+                    Assert(page.ClipToBounds && System.Windows.Documents.FixedPage.GetLeft(page.Children[0]) == 10 && System.Windows.Documents.FixedPage.GetTop(page.Children[0]) == 15, "Printer margins were lost");
+                    string xps = Path.ChangeExtension(jpeg, ".xps");
+                    using (var output = new System.Windows.Xps.Packaging.XpsDocument(xps, FileAccess.Write))
+                        System.Windows.Xps.Packaging.XpsDocument.CreateXpsDocumentWriter(output).Write(page, ticket);
+                    using var read = new System.Windows.Xps.Packaging.XpsDocument(xps, FileAccess.Read);
+                    var paginator = read.GetFixedDocumentSequence().DocumentPaginator;
+                    paginator.ComputePageCount();
+                    Assert(paginator.PageCount == 1 && Math.Abs(paginator.GetPage(0).Size.Width - 600) < 1, "Serialized print document has the wrong page count or size");
+                    var rendered = new System.Windows.Media.Imaging.RenderTargetBitmap(600, 400, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+                    rendered.Render(paginator.GetPage(0).Visual);
+                    var pixel = new byte[4];
+                    rendered.CopyPixels(new Int32Rect(300, 200, 1, 1), pixel, 4, 0);
+                    Assert(pixel[3] > 0 && pixel.Take(3).Any(channel => channel < 240), "Serialized print page lost the photo");
+                }
+            });
             Test("Manually entered portrait dimensions survive the settings Save and reopen flow", () =>
             {
                 var oldSettings = SettingsWindow.AppSettings;
@@ -647,7 +772,25 @@ internal static class Program
         Set(page, "_previewRunning", true);
         return page;
     }
-    private static GoogleDriveService OfflineDrive() => (GoogleDriveService)RuntimeHelpers.GetUninitializedObject(typeof(GoogleDriveService));
+    private static GoogleDriveService OfflineDrive() => CreateOfflineDrive(Path.Combine(TempDir, "offline-service"));
+    private static GoogleDriveService CreateOfflineDrive(string directory) =>
+        (GoogleDriveService)typeof(GoogleDriveService).GetConstructor(PrivateInstance, null, new[] { typeof(Func<bool>), typeof(string) }, null)
+            .Invoke(new object[] { (Func<bool>)(() => false), directory });
+
+    private sealed class OfflineHttpFactory : Google.Apis.Http.IHttpClientFactory
+    {
+        public Google.Apis.Http.ConfigurableHttpClient CreateHttpClient(Google.Apis.Http.CreateHttpClientArgs args) =>
+            new Google.Apis.Http.ConfigurableHttpClient(new Google.Apis.Http.ConfigurableMessageHandler(new NoNetworkHandler()));
+    }
+
+    private sealed class NoNetworkHandler : System.Net.Http.HttpMessageHandler
+    {
+        protected override async Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request, System.Threading.CancellationToken token)
+        {
+            await Task.Delay(System.Threading.Timeout.Infinite, token);
+            throw new System.Net.Http.HttpRequestException("Simulated disconnected network");
+        }
+    }
     private static IList Photos(PhotoBoothPage page) => Field<IList>(page, "_capturedPhotos");
     private static T Field<T>(object instance, string name) => (T)instance.GetType().GetField(name, PrivateInstance).GetValue(instance);
     private static void Set(object instance, string name, object value) => instance.GetType().GetField(name, PrivateInstance).SetValue(instance, value);

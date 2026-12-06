@@ -22,11 +22,13 @@ namespace UnifiedPhotoBooth
         private const int ThumbnailSize = 260;
         private string _eventFolderId;
         private int _loadVersion;
+        private readonly GoogleDriveService _driveService;
         
-        public GalleryPage(string eventFolderId = null)
+        public GalleryPage(string eventFolderId = null, GoogleDriveService driveService = null)
         {
             InitializeComponent();
             _eventFolderId = eventFolderId;
+            _driveService = driveService ?? new GoogleDriveService();
             Loaded += GalleryPage_Loaded;
         }
         
@@ -58,7 +60,7 @@ namespace UnifiedPhotoBooth
                 }
                 else
                 {
-                    // Если событие выбрано, загружаем ТОЛЬКО файлы из Google Drive для этого события
+                    // Локальные файлы события доступны и при недоступном Google Drive.
                     await LoadEventFiles(allMediaFiles);
                 }
                 if (version != _loadVersion) return;
@@ -87,6 +89,12 @@ namespace UnifiedPhotoBooth
                         Margin = new Thickness(20)
                     };
                     galleryPanel.Children.Add(noItemsText);
+                    if (!string.IsNullOrEmpty(_eventFolderId))
+                    {
+                        var showLocal = new Button { Content = "Все локальные фото и видео", Margin = new Thickness(20), Padding = new Thickness(12) };
+                        showLocal.Click += (s, e) => { _eventFolderId = null; LoadGalleryItems(); };
+                        galleryPanel.Children.Add(showLocal);
+                    }
                 }
             }
             catch (Exception ex)
@@ -134,6 +142,8 @@ namespace UnifiedPhotoBooth
                     });
                 allMediaFiles.AddRange(videoFiles);
             }
+            if (!string.IsNullOrEmpty(_eventFolderId))
+                allMediaFiles.RemoveAll(file => !LocalMediaCatalog.MatchesEvent(file.FilePath, _eventFolderId));
         }
 
         private void AddUserFiles(List<MediaFileInfo> files, string directory, bool video)
@@ -150,16 +160,16 @@ namespace UnifiedPhotoBooth
         
         private async Task LoadEventFiles(List<MediaFileInfo> allMediaFiles)
         {
+            LoadLocalFiles(allMediaFiles);
+            if (!_driveService.IsOnline || LocalMediaCatalog.IsLocalEvent(_eventFolderId)) return;
             try
             {
-                // Создаем экземпляр GoogleDriveService для загрузки файлов события
-                var driveService = new GoogleDriveService();
-                
                 // Загружаем файлы из Google Drive для выбранного события
-                var eventFiles = await driveService.GetEventFilesAsync(_eventFolderId);
+                var eventFiles = await _driveService.GetEventFilesAsync(_eventFolderId);
                 
                 foreach (var file in eventFiles)
                 {
+                    if (allMediaFiles.Any(local => local.FileName.Equals(file.Name, StringComparison.OrdinalIgnoreCase))) continue;
                     var mediaFile = new MediaFileInfo
                     {
                         FilePath = file.DownloadUrl, // URL для скачивания
@@ -176,8 +186,7 @@ namespace UnifiedPhotoBooth
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"Ошибка при загрузке файлов события: {ex.Message}");
-                // При ошибке НЕ загружаем локальные файлы, чтобы избежать дублирования
-                // Просто возвращаем пустой список
+                // Уже добавленные локальные файлы остаются доступными.
             }
         }
         
@@ -527,7 +536,7 @@ namespace UnifiedPhotoBooth
             NavigationService.GoBack();
         }
         
-        private void BtnShare_Click(object sender, RoutedEventArgs e)
+        private async void BtnShare_Click(object sender, RoutedEventArgs e)
         {
             try
             {
@@ -542,44 +551,12 @@ namespace UnifiedPhotoBooth
                 }
                 else
                 {
-                    // Создаем QR-код напрямую, ведущий на Google Drive
-                    var driveService = new GoogleDriveService();
-                    string fileName = Path.GetFileName(_imagePath);
-                    
-                    // Создаем QR-код, ведущий на универсальную папку Google Drive
-                    string googleDriveUrl = "https://drive.google.com/drive/folders/1FR92J38OPdLZoCaKKZ6lW7EucdGtG624";
-                    
-                    // Генерируем QR-код
-                    var qrGenerator = new QRCoder.QRCodeGenerator();
-                    var qrCodeData = qrGenerator.CreateQrCode(googleDriveUrl, QRCoder.QRCodeGenerator.ECCLevel.H);
-                    var qrCode = new QRCoder.QRCode(qrCodeData);
-                    
-                    // Получаем настройки QR-кода
-                    var appSettings = SettingsWindow.AppSettings;
-                    System.Drawing.Color qrForeColor = System.Drawing.ColorTranslator.FromHtml(appSettings.QrForegroundColor);
-                    System.Drawing.Color qrBackColor = System.Drawing.ColorTranslator.FromHtml(appSettings.QrBackgroundColor);
-                    
-                    // Создаем QR-код с настраиваемыми цветами
-                    var qrBitmap = qrCode.GetGraphic(20, qrForeColor, qrBackColor, false);
-                    
-                    // Изменяем размер QR-кода
-                    int size = appSettings.QrCodeSize;
-                    var resizedQrBitmap = new System.Drawing.Bitmap(size, size);
-                    using (var g = System.Drawing.Graphics.FromImage(resizedQrBitmap))
-                    {
-                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                        g.DrawImage(qrBitmap, new System.Drawing.Rectangle(0, 0, size, size));
-                    }
-                    
-                    // Сохраняем QR-код локально
-                    string qrFilePath = Path.Combine(
-                        Path.GetDirectoryName(_imagePath),
-                        Path.GetFileNameWithoutExtension(fileName) + "_qr.png");
-                    
-                    resizedQrBitmap.Save(qrFilePath, System.Drawing.Imaging.ImageFormat.Png);
-                    
-                    // Показываем QR-код
-                    NavigationService.Navigate(new QRCodePage(qrFilePath, false, true));
+                    var driveService = await Task.Run(() => new GoogleDriveService());
+                    var result = await driveService.UploadPhotoAsync(_imagePath, Path.GetFileNameWithoutExtension(_imagePath), _eventFolderId);
+                    using var qrCode = result.QrCode;
+                    string qrFilePath = Path.ChangeExtension(_imagePath, null) + "_qr.png";
+                    qrCode.Save(qrFilePath, System.Drawing.Imaging.ImageFormat.Png);
+                    if (IsLoaded) NavigationService.Navigate(new QRCodePage(qrFilePath, false, true));
                 }
             }
             catch (Exception ex)
@@ -611,75 +588,7 @@ namespace UnifiedPhotoBooth
         
         private void DirectPrint(string imagePath)
         {
-            try
-            {
-                // Проверяем, выбран ли принтер в настройках
-                if (string.IsNullOrEmpty(SettingsWindow.AppSettings.SelectedPrinter))
-                {
-                    MessageBox.Show("В настройках не выбран принтер. Пожалуйста, настройте принтер в настройках приложения.", 
-                                   "Предупреждение", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
-                }
-                
-                var printDialog = new PrintDialog();
-                // Устанавливаем принтер из сохраненных настроек
-                printDialog.PrintQueue = new PrintQueue(new PrintServer(), SettingsWindow.AppSettings.SelectedPrinter);
-                
-                // Загружаем изображение
-                BitmapImage bitmapImage = new BitmapImage(new Uri(imagePath, UriKind.Absolute));
-                
-                // Создаем элемент Image для печати
-                Image printImage = new Image();
-                printImage.Source = bitmapImage;
-                
-                // Настраиваем режим обработки изображения
-                switch (SettingsWindow.AppSettings.PrintProcessingMode)
-                {
-                    case ImageProcessingMode.Stretch:
-                        printImage.Stretch = Stretch.Fill;
-                        break;
-                    case ImageProcessingMode.Crop:
-                        printImage.Stretch = Stretch.UniformToFill;
-                        break;
-                    case ImageProcessingMode.Scale:
-                        printImage.Stretch = Stretch.Uniform;
-                        break;
-                }
-                
-                // Устанавливаем размеры страницы с учётом специфичных форматов
-                PhotoPrintSettings.Apply(printDialog.PrintTicket, SettingsWindow.AppSettings,
-                    bitmapImage.PixelWidth, bitmapImage.PixelHeight);
-                
-                // Масштабируем изображение для печати
-                var capabilities = printDialog.PrintQueue.GetPrintCapabilities(printDialog.PrintTicket);
-                double pageW = capabilities?.OrientedPageMediaWidth ?? printDialog.PrintableAreaWidth;
-                double pageH = capabilities?.OrientedPageMediaHeight ?? printDialog.PrintableAreaHeight;
-                double originX = capabilities?.PageImageableArea?.OriginWidth ?? 0;
-                double originY = capabilities?.PageImageableArea?.OriginHeight ?? 0;
-
-                if (SettingsWindow.AppSettings.PrintStretchFull)
-                {
-                    // Заполнить всю страницу с учётом полей
-                    printImage.Stretch = Stretch.Fill;
-                    printImage.Width = pageW;
-                    printImage.Height = pageH;
-                    printImage.Measure(new System.Windows.Size(pageW, pageH));
-                    printImage.Arrange(new Rect(-originX, -originY, pageW, pageH));
-                }
-                else
-                {
-                    // В пределах printable area
-                    printImage.Measure(new System.Windows.Size(printDialog.PrintableAreaWidth, printDialog.PrintableAreaHeight));
-                    printImage.Arrange(new Rect(0, 0, printDialog.PrintableAreaWidth, printDialog.PrintableAreaHeight));
-                }
-                
-                // Отправляем на печать
-                printDialog.PrintVisual(printImage, "Печать фотографии");
-            }
-            catch (Exception ex)
-            {
-                throw new Exception($"Ошибка при подготовке изображения к печати: {ex.Message}", ex);
-            }
+            PhotoPrinter.Print(imagePath, SettingsWindow.AppSettings);
         }
     }
     
@@ -791,7 +700,7 @@ namespace UnifiedPhotoBooth
                 else
                 {
                     // Создаем новый QR-код и загружаем файл
-                    var driveService = new GoogleDriveService();
+                    var driveService = await Task.Run(() => new GoogleDriveService());
                     string fileName = Path.GetFileName(_videoPath);
                     string folderName = $"VideoBooth_{DateTime.Now:yyyyMMdd_HHmmss}";
 
@@ -923,51 +832,35 @@ namespace UnifiedPhotoBooth
             else
             {
                 // Создаем новый QR-код
-                GoogleDriveService driveService = new GoogleDriveService();
-                string folderName = $"{(_isVideo ? "VideoBooth" : "PhotoBooth")}_{System.DateTime.Now:yyyyMMdd_HHmmss}";
-                
-                try
+                Loaded += async (s, e) =>
                 {
-                    // Создаем задачу для загрузки файла
-                    Task<UploadResult> uploadTask;
-                    if (_isVideo)
+                    try
                     {
-                        uploadTask = driveService.UploadVideoAsync(_mediaPath, folderName, null);
-                    }
-                    else
-                    {
-                        uploadTask = driveService.UploadPhotoAsync(_mediaPath, folderName, null);
-                    }
-                    
-                    // Запускаем и ожидаем завершения
-                    uploadTask.Wait();
-                    
-                    // Получаем результат
-                    var result = uploadTask.Result;
-                    
-                    // Отображаем QR-код
-                    if (result != null && result.QrCode != null)
-                    {
-                        // Конвертируем QR-код в формат для отображения
-                        BitmapImage qrBitmap = new BitmapImage();
-                        using (MemoryStream ms = new MemoryStream())
+                        var driveService = await Task.Run(() => new GoogleDriveService());
+                        string folderName = $"{(_isVideo ? "VideoBooth" : "PhotoBooth")}_{System.DateTime.Now:yyyyMMdd_HHmmss}";
+                        var result = _isVideo
+                            ? await driveService.UploadVideoAsync(_mediaPath, folderName, null)
+                            : await driveService.UploadPhotoAsync(_mediaPath, folderName, null);
+                        using var qrCode = result.QrCode;
+                        if (!IsLoaded || qrCode == null) return;
+                        var qrBitmap = new BitmapImage();
+                        using (var ms = new MemoryStream())
                         {
-                            result.QrCode.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                            qrCode.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
                             ms.Position = 0;
                             qrBitmap.BeginInit();
                             qrBitmap.CacheOption = BitmapCacheOption.OnLoad;
                             qrBitmap.StreamSource = ms;
                             qrBitmap.EndInit();
                         }
-                        
                         qrImage.Source = qrBitmap;
                     }
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show($"Ошибка при создании QR-кода: {ex.Message}", "Ошибка", 
-                                   MessageBoxButton.OK, MessageBoxImage.Error);
-                }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show($"Ошибка при создании QR-кода: {ex.Message}", "Ошибка",
+                                       MessageBoxButton.OK, MessageBoxImage.Error);
+                    }
+                };
             }
             
             // Кнопка "Назад"
