@@ -140,6 +140,7 @@ namespace UnifiedPhotoBooth
             if (settings.PhotoCount < 1 || settings.PhotoCount > 4) settings.PhotoCount = 4;
             if (settings.CameraIndex < 0) settings.CameraIndex = 0;
             if (settings.MicrophoneIndex < 0) settings.MicrophoneIndex = 0;
+            settings.PreviewFps = PreviewFrameRate.Normalize(settings.PreviewFps);
             if (!double.IsFinite(settings.VideoFps) || settings.VideoFps < 1 || settings.VideoFps > 120) settings.VideoFps = 30;
             settings.TextElements ??= new System.Collections.Generic.List<TextElement>();
             if (settings.PhotoCountdownTime <= 0) settings.PhotoCountdownTime = 3;

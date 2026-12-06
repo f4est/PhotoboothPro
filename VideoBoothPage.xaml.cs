@@ -87,7 +87,7 @@ namespace UnifiedPhotoBooth
             }
             
             // UI only presents the most recent frame prepared by the capture worker.
-            _previewTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
+            _previewTimer = new DispatcherTimer { Interval = PreviewFrameRate.RefreshInterval(SettingsWindow.AppSettings.PreviewFps) };
             _previewTimer.Tick += (s, e) =>
             {
                 var preview = _previewFrames.TakeLatest();
@@ -165,6 +165,8 @@ namespace UnifiedPhotoBooth
                     return;
                 }
 
+                CameraConfiguration.ConfigureVideo(_capture);
+                _previewTimer.Interval = PreviewFrameRate.RefreshInterval(SettingsWindow.AppSettings.PreviewFps);
                 _captureCts = new System.Threading.CancellationTokenSource();
                 var token = _captureCts.Token;
                 var camera = _capture;
@@ -279,7 +281,7 @@ namespace UnifiedPhotoBooth
         private void CaptureLoop(VideoCapture camera, System.Threading.CancellationToken token)
         {
             // Recording FPS controls the writer, not the responsiveness of the live preview.
-            var minimumFrameInterval = TimeSpan.FromSeconds(1.0 / 60);
+            var minimumFrameInterval = PreviewFrameRate.CaptureInterval(SettingsWindow.AppSettings.PreviewFps, SettingsWindow.AppSettings.VideoFps);
             using var frame = new Mat();
             while (!token.IsCancellationRequested)
             {

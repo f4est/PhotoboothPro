@@ -217,6 +217,8 @@ namespace UnifiedPhotoBooth
         
         private void InitializeUIFromSettings()
         {
+            cbPreviewFps.SelectedValuePath = "Tag";
+            cbPreviewFps.SelectedValue = PreviewFrameRate.Normalize(AppSettings.PreviewFps).ToString(System.Globalization.CultureInfo.InvariantCulture);
             // Заполняем список камер
             RefreshCameraList();
             
@@ -673,7 +675,8 @@ namespace UnifiedPhotoBooth
                 MessageBox.Show("Не удалось открыть выбранную камеру", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
-            CameraConfiguration.ConfigurePhoto(capture);
+            int previewFps = SelectedPreviewFps();
+            CameraConfiguration.ConfigurePhotoWithFrameRate(capture, previewFps);
             var testWindow = new Window { Title = "Тест камеры", Width = 640, Height = 480,
                 WindowStartupLocation = WindowStartupLocation.CenterOwner, Owner = this };
             var image = new System.Windows.Controls.Image { Stretch = System.Windows.Media.Stretch.Uniform };
@@ -708,7 +711,7 @@ namespace UnifiedPhotoBooth
                 }
                 catch (Exception ex) { System.Threading.Interlocked.Exchange(ref failure, ex.Message); }
             });
-            var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
+            var timer = new System.Windows.Threading.DispatcherTimer { Interval = PreviewFrameRate.RefreshInterval(previewFps) };
             timer.Tick += (s, args) =>
             {
                 var preview = previewFrames.TakeLatest();
@@ -2524,6 +2527,7 @@ namespace UnifiedPhotoBooth
         {
             try
             {
+                AppSettings.PreviewFps = SelectedPreviewFps();
                 // Сохраняем настройки из интерфейса
                 if (cbCameras.SelectedIndex >= 0)
                 {
@@ -3027,6 +3031,12 @@ namespace UnifiedPhotoBooth
             }
         }
 
+        private int SelectedPreviewFps()
+        {
+            return cbPreviewFps.SelectedItem is ComboBoxItem item && int.TryParse(item.Tag?.ToString(), out int fps)
+                ? PreviewFrameRate.Normalize(fps) : 30;
+        }
+
         private static bool TryParseDimension(string text, out double value)
         {
             return double.TryParse(text.Replace(',', '.'), System.Globalization.NumberStyles.Float,
@@ -3109,6 +3119,7 @@ namespace UnifiedPhotoBooth
     {
         // Настройки камеры
         public int CameraIndex { get; set; } = 0;
+        public int PreviewFps { get; set; } = 30; // 0 = native camera frame rate
         public string RotationMode { get; set; } = "Без поворота";
         public bool MirrorMode { get; set; } = false;
         

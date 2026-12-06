@@ -23,6 +23,32 @@ internal static class Program
         System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
         try
         {
+            if (args.Contains("--preview-rates"))
+            {
+                foreach (int index in new[] { 0, 1 })
+                {
+                    foreach (int fps in new[] { 0, 30, 60 })
+                    {
+                        SettingsWindow.AppSettings = new AppSettings { PreviewFps = fps };
+                        using var camera = new VideoCapture(index, VideoCaptureAPIs.DSHOW);
+                        Assert(camera.IsOpened(), $"Camera {index} could not be opened");
+                        typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.CameraConfiguration").GetMethod("ConfigurePhoto").Invoke(null, new object[] { camera });
+                        using var frame = new Mat();
+                        for (int i = 0; i < 5; i++) Assert(camera.Read(frame), "No camera frame");
+                        var watch = Stopwatch.StartNew();
+                        for (int i = 0; i < 30; i++) Assert(camera.Read(frame) && !frame.Empty(), "No camera frame");
+                        Console.WriteLine($"Camera {index}, request={(fps == 0 ? "Auto" : fps.ToString())}: {frame.Width}x{frame.Height}, measured={30 / watch.Elapsed.TotalSeconds:F1} FPS");
+                    }
+                    SettingsWindow.AppSettings = new AppSettings { PreviewFps = 60, VideoFps = 30 };
+                    using var videoCamera = new VideoCapture(index, VideoCaptureAPIs.DSHOW);
+                    Assert(videoCamera.IsOpened(), $"Video camera {index} could not be opened");
+                    typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.CameraConfiguration").GetMethod("ConfigureVideo").Invoke(null, new object[] { videoCamera });
+                    using var videoFrame = new Mat();
+                    Assert(videoCamera.Read(videoFrame) && !videoFrame.Empty(), "Video preview lost frames when requesting 60 FPS");
+                    Console.WriteLine($"Camera {index}, video preview request=60: valid {videoFrame.Width}x{videoFrame.Height} frame");
+                }
+                return 0;
+            }
             if (args.Contains("--camera-fps"))
             {
                 foreach (int index in new[] { 0, 1 })
@@ -103,12 +129,52 @@ internal static class Program
                     return true;
                 };
                 var configuration = typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.CameraConfiguration");
-                configuration.GetMethod("ConfigurePhotoProperties", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { set });
+                configuration.GetMethod("ConfigurePhotoProperties", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { set, 30 });
                 Assert(mode[VideoCaptureProperties.FrameWidth] == 1920 && mode[VideoCaptureProperties.FrameHeight] == 1080,
                     "Full HD photo resolution changed");
                 Assert(mode[VideoCaptureProperties.Fps] == 30, "Preview did not request 30 FPS");
                 Assert(mode[VideoCaptureProperties.FourCC] == VideoWriter.FourCC('M', 'J', 'P', 'G'),
                     "Stream negotiation reverted to the slow raw format");
+            });
+            Test("Auto preview leaves native FPS untouched and 60 FPS is requested before MJPEG", () =>
+            {
+                var configuration = typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.CameraConfiguration");
+                var configure = configuration.GetMethod("ConfigurePhotoProperties", BindingFlags.NonPublic | BindingFlags.Static);
+                var calls = new List<(VideoCaptureProperties Property, double Value)>();
+                Func<VideoCaptureProperties, double, bool> set = (property, value) => { calls.Add((property, value)); return true; };
+                configure.Invoke(null, new object[] { set, 0 });
+                Assert(!calls.Any(c => c.Property == VideoCaptureProperties.Fps), "Auto forced the driver's frame rate");
+                calls.Clear();
+                configure.Invoke(null, new object[] { set, 60 });
+                Assert(calls.Any(c => c.Property == VideoCaptureProperties.Fps && c.Value == 60), "60 FPS was not requested");
+                Assert(calls[^1].Property == VideoCaptureProperties.FourCC, "FPS selection broke MJPEG negotiation");
+            });
+            Test("Preview rate controls both screens and does not lower the recording rate", () =>
+            {
+                SettingsWindow.AppSettings = new AppSettings { PreviewFps = 60, VideoFps = 30 };
+                var photo = new PhotoBoothPage(OfflineDrive());
+                var video = new VideoBoothPage(OfflineDrive());
+                Assert(Math.Abs(Field<DispatcherTimer>(photo, "_previewTimer").Interval.TotalMilliseconds - 1000.0 / 60) < 0.1, "Photo preview still capped at 30 FPS");
+                Assert(Math.Abs(Field<DispatcherTimer>(video, "_previewTimer").Interval.TotalMilliseconds - 1000.0 / 60) < 0.1, "Video preview still capped at 30 FPS");
+                var rates = typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.PreviewFrameRate");
+                var captureInterval = (TimeSpan)rates.GetMethod("CaptureInterval").Invoke(null, new object[] { 15, 60.0 });
+                Assert(Math.Abs(captureInterval.TotalMilliseconds - 1000.0 / 60) < 0.1, "15 FPS preview lowered 60 FPS capture");
+                Assert(SettingsWindow.AppSettings.VideoFps == 30, "Preview setting changed the recording setting");
+            });
+            Test("Preview FPS survives serialization and older settings keep 30 FPS", () =>
+            {
+                foreach (int fps in new[] { 0, 15, 24, 25, 30, 50, 60 })
+                {
+                    string json = System.Text.Json.JsonSerializer.Serialize(new AppSettings { PreviewFps = fps });
+                    var restored = System.Text.Json.JsonSerializer.Deserialize<AppSettings>(json);
+                    typeof(SettingsManager).GetMethod("ValidateSettings", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { restored });
+                    Assert(restored.PreviewFps == fps, $"Preview FPS {fps} did not survive persistence");
+                }
+                var older = System.Text.Json.JsonSerializer.Deserialize<AppSettings>("{\"CameraIndex\":1}");
+                Assert(older.PreviewFps == 30, "Older configuration changed its default frame rate");
+                var invalid = new AppSettings { PreviewFps = -1 };
+                typeof(SettingsManager).GetMethod("ValidateSettings", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { invalid });
+                Assert(invalid.PreviewFps == 30, "Invalid preview FPS was not repaired");
             });
             Test("Reset during photo countdown", () =>
             {

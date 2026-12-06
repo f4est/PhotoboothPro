@@ -63,7 +63,7 @@ namespace UnifiedPhotoBooth
             // Инициализация таймеров
             _previewTimer = new DispatcherTimer
             {
-                Interval = TimeSpan.FromMilliseconds(33) // ~30 fps
+                Interval = PreviewFrameRate.RefreshInterval(SettingsWindow.AppSettings.PreviewFps)
             };
             _previewTimer.Tick += PreviewTimer_Tick;
             
@@ -127,6 +127,7 @@ namespace UnifiedPhotoBooth
                     throw new InvalidOperationException("Не удалось открыть камеру. Проверьте настройки.");
 
                 CameraConfiguration.ConfigurePhoto(_capture);
+                _previewTimer.Interval = PreviewFrameRate.RefreshInterval(SettingsWindow.AppSettings.PreviewFps);
                 _captureCts = new System.Threading.CancellationTokenSource();
                 var camera = _capture;
                 var token = _captureCts.Token;

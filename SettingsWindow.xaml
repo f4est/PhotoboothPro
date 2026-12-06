@@ -61,6 +61,8 @@
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
@@ -86,9 +88,23 @@
                                VerticalAlignment="Center" Margin="0,0,10,0"/>
                     <CheckBox x:Name="chkMirrorMode" Grid.Row="2" Grid.Column="1" 
                               Margin="0,10" VerticalAlignment="Center"/>
-                    
+
+                    <TextBlock Text="Частота предпросмотра:" Grid.Row="3" Grid.Column="0"
+                               VerticalAlignment="Center" Margin="0,0,10,0"/>
+                    <ComboBox x:Name="cbPreviewFps" Grid.Row="3" Grid.Column="1"
+                              Margin="0,5" Height="30" VerticalContentAlignment="Center">
+                        <ComboBoxItem Content="Авто (как у камеры)" Tag="0"/>
+                        <ComboBoxItem Content="15 FPS" Tag="15"/>
+                        <ComboBoxItem Content="24 FPS" Tag="24"/>
+                        <ComboBoxItem Content="25 FPS" Tag="25"/>
+                        <ComboBoxItem Content="30 FPS" Tag="30" IsSelected="True"/>
+                        <ComboBoxItem Content="50 FPS" Tag="50"/>
+                        <ComboBoxItem Content="60 FPS" Tag="60"/>
+                    </ComboBox>
+                    <TextBlock Grid.Row="4" Grid.ColumnSpan="2" Margin="0,5,0,5" TextWrapping="Wrap" Foreground="Gray"
+                               Text="Для фото и видеопревью. Фактическая частота зависит от камеры и EOS Webcam Utility. FPS записи задаётся отдельно во вкладке «Видеобудка»."/>
                     <Button x:Name="btnTestCamera" Content="Проверить камеру" 
-                            Grid.Row="3" Grid.Column="1" Margin="0,10,0,0"
+                            Grid.Row="5" Grid.Column="1" Margin="0,10,0,0"
                             Height="35" Width="150" HorizontalAlignment="Left"
                             Click="BtnTestCamera_Click"/>
                 </Grid>
@@ -210,7 +226,7 @@
                     <ComboBox x:Name="cbMicrophones" Grid.Row="2" Grid.Column="1" 
                               Margin="0,5" Height="30" VerticalContentAlignment="Center"/>
                     
-                    <TextBlock Text="Частота кадров (FPS):" Grid.Row="3" Grid.Column="0" 
+                    <TextBlock Text="Частота записи (FPS):" Grid.Row="3" Grid.Column="0"
                                VerticalAlignment="Center" Margin="0,0,10,0"/>
                     <ComboBox x:Name="cbVideoFps" Grid.Row="3" Grid.Column="1" 
                               Margin="0,5" Height="30" VerticalContentAlignment="Center">
@@ -439,4 +455,4 @@
             </StackPanel>
         </DockPanel>
     </Grid>
-</Window> 
+</Window>
