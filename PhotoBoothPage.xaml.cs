@@ -42,6 +42,7 @@ namespace UnifiedPhotoBooth
         private List<Mat> _capturedPhotos;
         private string _finalImagePath;
         private string _lastUniversalFolderId;
+        private string _uploadingMediaPath;
         
         private DispatcherTimer _countdownTimer;
         private int _countdownValue;
@@ -446,63 +447,47 @@ namespace UnifiedPhotoBooth
 
         private async void BtnShare_Click(object sender, RoutedEventArgs e)
         {
-            if (string.IsNullOrEmpty(_finalImagePath) || !File.Exists(_finalImagePath))
-            {
-                ShowError("Файл коллажа не найден.");
-                return;
-            }
-            
-            string imagePath = _finalImagePath;
+            await ShareMediaAsync(_finalImagePath, automatic: false);
+        }
+
+        private async Task ShareMediaAsync(string mediaPath, bool automatic)
+        {
+            if (string.IsNullOrEmpty(mediaPath) || !File.Exists(mediaPath) || _uploadingMediaPath == mediaPath) return;
+            _uploadingMediaPath = mediaPath;
+            UpdateShareButtonVisibility();
             try
             {
-                ShowStatus("Загрузка фото", "Пожалуйста, подождите...");
-                
-                // Отключаем кнопки на время загрузки
-                btnReset.IsEnabled = true;
-                btnShare.IsEnabled = false;
-                btnPrint.IsEnabled = true;
-                
-                // Загружаем фото в Google Drive
-                string folderName = $"PhotoBooth_{System.DateTime.Now:yyyyMMdd_HHmmss}";
-                var result = await _driveService.UploadPhotoAsync(imagePath, folderName, _eventFolderId, false, _lastUniversalFolderId);
-                using var qrCode = result.QrCode;
-                if (!IsLoaded || _finalImagePath != imagePath) return;
-                
-                // Сохраняем ID папки для возможного повторного использования
-                _lastUniversalFolderId = result.FolderId;
-                
-                // Конвертируем QR-код в формат для отображения
-                BitmapImage qrImage = new BitmapImage();
-                using (MemoryStream ms = new MemoryStream())
+                string qrPath = Path.ChangeExtension(mediaPath, null) + "_qr.png";
+                if (!File.Exists(qrPath))
                 {
-                    result.QrCode.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
-                    ms.Position = 0;
-                    qrImage.BeginInit();
-                    qrImage.CacheOption = BitmapCacheOption.OnLoad;
-                    qrImage.StreamSource = ms;
-                    qrImage.EndInit();
+                    if (!automatic) ShowStatus("Загрузка фото", "Пожалуйста, подождите...");
+                    var result = await _driveService.UploadPhotoAsync(mediaPath, Path.GetFileNameWithoutExtension(mediaPath), _eventFolderId);
+                    using var qrCode = result.QrCode;
+                    qrCode.Save(qrPath, System.Drawing.Imaging.ImageFormat.Png);
+                    if (_finalImagePath == mediaPath) _lastUniversalFolderId = result.FolderId;
                 }
-                
-                // Отображаем только QR-код без ссылки
+                if (automatic || _finalImagePath != mediaPath) return;
+                var qrImage = new BitmapImage();
+                qrImage.BeginInit();
+                qrImage.CacheOption = BitmapCacheOption.OnLoad;
+                qrImage.UriSource = new Uri(qrPath, UriKind.Absolute);
+                qrImage.EndInit();
                 imgQrCode.Source = qrImage;
                 imgQrCode.Visibility = Visibility.Visible;
-                
-                // Скрываем текстовое поле ссылки
                 txtQrCodeUrl.Visibility = Visibility.Collapsed;
-                
-                ShowStatus("Фото загружено", "Отсканируйте QR-код для доступа к фотографии");
+                ShowStatus("Готово", "Отсканируйте QR-код для доступа к файлу");
             }
             catch (Exception ex)
             {
-                ShowError($"Ошибка при загрузке фото: {ex.Message}");
-                System.Diagnostics.Debug.WriteLine($"Ошибка в BtnShare_Click: {ex.Message}");
+                if (_finalImagePath == mediaPath)
+                    ShowStatus(automatic ? "Файл сохранён локально" : "Не удалось поделиться",
+                        ex.Message + " Можно повторить кнопкой «Поделиться».");
+                Debug.WriteLine($"Ошибка загрузки фото: {ex}");
             }
             finally
             {
-                // Включаем кнопки
-                btnReset.IsEnabled = true;
-                btnShare.IsEnabled = true;
-                btnPrint.IsEnabled = true;
+                if (_uploadingMediaPath == mediaPath) _uploadingMediaPath = null;
+                UpdateShareButtonVisibility();
             }
         }
         
@@ -566,8 +551,9 @@ namespace UnifiedPhotoBooth
         
         private void UpdateShareButtonVisibility()
         {
-            // Показываем кнопку "Поделиться" только если есть интернет
-            btnShare.Visibility = _driveService.IsOnline ? Visibility.Visible : Visibility.Collapsed;
+            bool hasResult = !string.IsNullOrEmpty(_finalImagePath) && File.Exists(_finalImagePath);
+            btnShare.Visibility = hasResult ? Visibility.Visible : Visibility.Collapsed;
+            btnShare.IsEnabled = hasResult && _uploadingMediaPath != _finalImagePath;
         }
         
         private Mat CreateCollage()
@@ -825,19 +811,9 @@ namespace UnifiedPhotoBooth
 
         private async void UploadToGoogleDriveAsync(string imagePath)
         {
-            try
-            {
-                if (_driveService == null || !_driveService.IsOnline) return;
-                var result = await _driveService.UploadPhotoAsync(imagePath, Path.GetFileNameWithoutExtension(imagePath), _eventFolderId);
-                using (result.QrCode)
-                {
-                    result.QrCode?.Save(Path.ChangeExtension(imagePath, null) + "_qr.png", System.Drawing.Imaging.ImageFormat.Png);
-                }
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"Ошибка при загрузке фото на Google Drive: {ex.Message}");
-            }
+            if (_driveService?.IsOnline == true)
+                await ShareMediaAsync(imagePath, automatic: true);
         }
+
     }
 }

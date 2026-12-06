@@ -42,6 +42,7 @@ namespace UnifiedPhotoBooth
         private bool _resumeResult;
         private string _recordingFilePath;
         private string _lastUniversalFolderId;
+        private string _uploadingMediaPath;
         
         private DispatcherTimer _countdownTimer;
         private int _countdownValue;
@@ -992,39 +993,10 @@ namespace UnifiedPhotoBooth
         
         private async void UploadVideoToGoogleDriveAsync()
         {
-            string recordingPath = _recordingFilePath;
-            // Запускаем загрузку в отдельном потоке, чтобы не блокировать UI
-            await Task.Run(async () =>
-            {
-                try
-                {
-                    if (_driveService != null && _driveService.IsOnline && File.Exists(recordingPath))
-                    {
-                        // Загружаем на Google Drive
-                        string folderName = $"VideoBooth_{DateTime.Now:yyyyMMdd_HHmmss}";
-                        var result = await _driveService.UploadVideoAsync(recordingPath, folderName, _eventFolderId);
-                        using var qrCode = result.QrCode;
-                        
-                        // Сохраняем QR-код локально рядом с видео
-                        if (result.QrCode != null)
-                        {
-                            string videosDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "VideoBooth");
-                            string qrPath = Path.ChangeExtension(recordingPath, null) + "_qr.png";
-                            result.QrCode.Save(qrPath, System.Drawing.Imaging.ImageFormat.Png);
-                        }
-                        
-                        System.Diagnostics.Debug.WriteLine("Видео успешно загружено на Google Drive");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine($"Ошибка при загрузке видео на Google Drive: {ex.Message}");
-                    // Не показываем ошибку пользователю, так как это фоновый процесс
-                }
-            });
+            if (_driveService?.IsOnline == true)
+                await ShareMediaAsync(_recordingFilePath, automatic: true);
         }
-        
-        // Метод для финализации обработки видео и обновления UI
+
         private async void FinalizeVideoProcessing()
         {
             var sessionToken = _session.Token;
@@ -1396,65 +1368,47 @@ namespace UnifiedPhotoBooth
         
         private async void BtnShare_Click(object sender, RoutedEventArgs e)
         {
-            if (string.IsNullOrEmpty(_recordingFilePath) || !System.IO.File.Exists(_recordingFilePath))
-            {
-                ShowError("Файл видео не найден.");
-                return;
-            }
-            
-            string recordingPath = _recordingFilePath;
+            await ShareMediaAsync(_recordingFilePath, automatic: false);
+        }
+
+        private async Task ShareMediaAsync(string mediaPath, bool automatic)
+        {
+            if (string.IsNullOrEmpty(mediaPath) || !File.Exists(mediaPath) || _uploadingMediaPath == mediaPath) return;
+            _uploadingMediaPath = mediaPath;
+            UpdateShareButtonVisibility();
             try
             {
-                ShowStatus("Загрузка видео", "Пожалуйста, подождите...");
-                
-                // Отключаем кнопки на время загрузки
-                btnReset.IsEnabled = true;
-                btnShare.IsEnabled = false;
-                btnPlayPause.IsEnabled = false;
-                btnTogglePreview.IsEnabled = false;
-                
-                // Загружаем видео в Google Drive
-                string folderName = $"VideoBooth_{System.DateTime.Now:yyyyMMdd_HHmmss}";
-                var result = await _driveService.UploadVideoAsync(recordingPath, folderName, _eventFolderId, false, _lastUniversalFolderId);
-                
-                using var qrCode = result.QrCode;
-                if (!IsLoaded || _recordingFilePath != recordingPath) return;
-                // Сохраняем ID папки для возможного повторного использования
-                _lastUniversalFolderId = result.FolderId;
-                
-                // Конвертируем QR-код в формат для отображения
-                BitmapImage qrImage = new BitmapImage();
-                using (System.IO.MemoryStream ms = new System.IO.MemoryStream())
+                string qrPath = Path.ChangeExtension(mediaPath, null) + "_qr.png";
+                if (!File.Exists(qrPath))
                 {
-                    result.QrCode.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
-                    ms.Position = 0;
-                    qrImage.BeginInit();
-                    qrImage.CacheOption = BitmapCacheOption.OnLoad;
-                    qrImage.StreamSource = ms;
-                    qrImage.EndInit();
+                    if (!automatic) ShowStatus("Загрузка видео", "Пожалуйста, подождите...");
+                    var result = await _driveService.UploadVideoAsync(mediaPath, Path.GetFileNameWithoutExtension(mediaPath), _eventFolderId);
+                    using var qrCode = result.QrCode;
+                    qrCode.Save(qrPath, System.Drawing.Imaging.ImageFormat.Png);
+                    if (_recordingFilePath == mediaPath) _lastUniversalFolderId = result.FolderId;
                 }
-                
-                // Отображаем только QR-код без ссылки
+                if (automatic || _recordingFilePath != mediaPath) return;
+                var qrImage = new BitmapImage();
+                qrImage.BeginInit();
+                qrImage.CacheOption = BitmapCacheOption.OnLoad;
+                qrImage.UriSource = new Uri(qrPath, UriKind.Absolute);
+                qrImage.EndInit();
                 imgQrCode.Source = qrImage;
                 imgQrCode.Visibility = Visibility.Visible;
-                
-                // Скрываем текстовое поле ссылки
                 txtQrCodeUrl.Visibility = Visibility.Collapsed;
-                
-                ShowStatus("Видео загружено", "Отсканируйте QR-код для доступа к видео");
+                ShowStatus("Готово", "Отсканируйте QR-код для доступа к файлу");
             }
-            catch (System.Exception ex)
+            catch (Exception ex)
             {
-                ShowError($"Ошибка при загрузке видео: {ex.Message}");
-                System.Diagnostics.Debug.WriteLine($"Ошибка в BtnShare_Click: {ex.Message}");
+                if (_recordingFilePath == mediaPath)
+                    ShowStatus(automatic ? "Файл сохранён локально" : "Не удалось поделиться",
+                        ex.Message + " Можно повторить кнопкой «Поделиться».");
+                Debug.WriteLine($"Ошибка загрузки видео: {ex}");
             }
             finally
             {
-                // Включаем кнопки
-                btnReset.IsEnabled = true;
-                btnShare.IsEnabled = true;
-                btnPlayPause.IsEnabled = true;
-                btnTogglePreview.IsEnabled = true;
+                if (_uploadingMediaPath == mediaPath) _uploadingMediaPath = null;
+                UpdateShareButtonVisibility();
             }
         }
         
@@ -1688,8 +1642,9 @@ namespace UnifiedPhotoBooth
         // Добавляю метод для проверки возможности делиться
         private void UpdateShareButtonVisibility()
         {
-            // Показываем кнопку "Поделиться" только если есть интернет
-            btnShare.Visibility = _driveService.IsOnline ? Visibility.Visible : Visibility.Collapsed;
+            bool hasResult = !string.IsNullOrEmpty(_recordingFilePath) && File.Exists(_recordingFilePath);
+            btnShare.Visibility = hasResult ? Visibility.Visible : Visibility.Collapsed;
+            btnShare.IsEnabled = hasResult && _uploadingMediaPath != _recordingFilePath;
         }
         
         private void CleanupRecording()

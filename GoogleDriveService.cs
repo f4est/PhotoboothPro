@@ -52,12 +52,12 @@ namespace UnifiedPhotoBooth
             return null;
         }
 
-        private void InitializeService()
+        private void InitializeService(bool checkConnection = true)
         {
             try
             {
                 // Проверяем наличие интернета
-                _isOnline = (_connectionProbe ?? CheckForInternetConnection)();
+                _isOnline = !checkConnection || (_connectionProbe ?? CheckForInternetConnection)();
 
                 if (_isOnline)
                 {
@@ -94,6 +94,16 @@ namespace UnifiedPhotoBooth
                 // В случае ошибки установки соединения переходим в офлайн-режим
                 _isOnline = false;
             }
+        }
+
+        private async Task EnsureUploadServiceAsync()
+        {
+            // A previous request failing does not mean the next one must fail. Reuse the
+            // client and try Drive itself; ICMP may be blocked even with working internet.
+            if (_driveService != null) return;
+            await Task.Run(() => InitializeService(checkConnection: false)).ConfigureAwait(false);
+            if (_driveService == null)
+                throw new InvalidOperationException("Не настроен доступ к Google Drive. Проверьте файл ключа рядом с приложением. Файл съёмки сохранён локально.");
         }
 
         // Проверка наличия интернет-соединения
@@ -180,10 +190,7 @@ namespace UnifiedPhotoBooth
         // Загрузка фото
         public async Task<UploadResult> UploadPhotoAsync(string filePath, string folderName, string eventFolderId, bool useLastFolder = false, string lastUniversalFolderId = null)
         {
-            if (!_isOnline)
-            {
-                throw new InvalidOperationException("Google Drive недоступен. Файл сохранён локально; повторите загрузку после подключения.");
-            }
+            await EnsureUploadServiceAsync().ConfigureAwait(false);
             
             try
             {
@@ -276,6 +283,7 @@ namespace UnifiedPhotoBooth
                     CheckUpload(await Task.Run(() => qrUploadRequest.Upload()));
                 }
                 
+                _isOnline = true;
                 return new UploadResult
                 {
                     FileId = universalFileId,
@@ -294,10 +302,7 @@ namespace UnifiedPhotoBooth
         // Загрузка видео
         public async Task<UploadResult> UploadVideoAsync(string filePath, string folderName, string eventFolderId, bool useLastFolder = false, string lastUniversalFolderId = null)
         {
-            if (!_isOnline)
-            {
-                throw new InvalidOperationException("Google Drive недоступен. Файл сохранён локально; повторите загрузку после подключения.");
-            }
+            await EnsureUploadServiceAsync().ConfigureAwait(false);
             
             try
             {
@@ -390,6 +395,7 @@ namespace UnifiedPhotoBooth
                     CheckUpload(await Task.Run(() => qrUploadRequest.Upload()));
                 }
                 
+                _isOnline = true;
                 return new UploadResult
                 {
                     FileId = universalFileId,

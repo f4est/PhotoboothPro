@@ -763,6 +763,72 @@ internal static class Program
                 catch (InvalidOperationException) { rejected = true; }
                 Assert(rejected, "Offline upload was falsely reported as successful");
             });
+            Test("Photo sharing survives a failed upload, event changes and a recovered connection", () =>
+            {
+                SettingsWindow.AppSettings = new AppSettings { PhotoCount = 1 };
+                var service = CreateOfflineDrive(Path.Combine(TempDir, "photo-reconnect"));
+                using var handler = new StubDriveHandler { Fail = true };
+                using var api = new Google.Apis.Drive.v3.DriveService(new Google.Apis.Services.BaseClientService.Initializer
+                    { HttpClientFactory = new StubDriveHttpFactory(handler) });
+                Set(service, "_driveService", api);
+                Set(service, "_isOnline", true);
+                var pages = new List<PhotoBoothPage>();
+                var paths = new List<string>();
+                try
+                {
+                    foreach (string eventId in new[] { "local_regression", "cloud-test-10" })
+                    {
+                        var page = new PhotoBoothPage(service, eventId);
+                        pages.Add(page);
+                        Photos(page).Add(new Mat(200, 300, MatType.CV_8UC3, new Scalar(30, 90, 150)));
+                        Call(page, "RenderPhotos", false);
+                        string path = Field<string>(page, "_finalImagePath");
+                        paths.Add(path);
+                        var share = Field<Button>(page, "btnShare");
+                        Assert(share.Visibility == Visibility.Visible && share.IsEnabled, "Event change hid sharing after an error");
+                        Complete((Task)Call(page, "ShareMediaAsync", path, true));
+                        Assert(!service.IsOnline && share.Visibility == Visibility.Visible && share.IsEnabled, "Failed auto-upload hid or disabled sharing");
+                        Assert(!File.Exists(Path.ChangeExtension(path, null) + "_qr.png"), "Failed upload created a success QR");
+                    }
+                    handler.Fail = false;
+                    var last = pages.Last();
+                    Complete((Task)Call(last, "ShareMediaAsync", paths.Last(), false));
+                    Assert(service.IsOnline && Field<Image>(last, "imgQrCode").Visibility == Visibility.Visible, "Manual retry did not recover without restarting");
+                    int calls = handler.Calls;
+                    Complete((Task)Call(last, "ShareMediaAsync", paths.Last(), false));
+                    Assert(handler.Calls == calls, "Viewing an existing QR uploaded the same photo again");
+                    Call(last, "BtnReset_Click", null, null);
+                    Assert(Field<Button>(last, "btnShare").Visibility == Visibility.Collapsed, "Reset left sharing visible without a result");
+                }
+                finally
+                {
+                    foreach (var page in pages) page.SuspendCamera();
+                    foreach (string path in paths) { File.Delete(path); File.Delete(path + ".event.json"); File.Delete(Path.ChangeExtension(path, null) + "_qr.png"); }
+                }
+            });
+            Test("Video sharing retries after a cloud failure and reuses its saved QR", () =>
+            {
+                SettingsWindow.AppSettings = new AppSettings();
+                var service = CreateOfflineDrive(Path.Combine(TempDir, "video-reconnect"));
+                using var handler = new StubDriveHandler { Fail = true };
+                using var api = new Google.Apis.Drive.v3.DriveService(new Google.Apis.Services.BaseClientService.Initializer
+                    { HttpClientFactory = new StubDriveHttpFactory(handler) });
+                Set(service, "_driveService", api);
+                var page = new VideoBoothPage(service, "cloud-test-10");
+                Set(page, "_recordingFilePath", fixture);
+                Call(page, "UpdateShareButtonVisibility");
+                var share = Field<Button>(page, "btnShare");
+                Assert(share.Visibility == Visibility.Visible && share.IsEnabled, "Offline video hid sharing");
+                Complete((Task)Call(page, "ShareMediaAsync", fixture, false));
+                Assert(!service.IsOnline && share.Visibility == Visibility.Visible && share.IsEnabled, "Video upload failure made sharing disappear");
+                handler.Fail = false;
+                Complete((Task)Call(page, "ShareMediaAsync", fixture, false));
+                Assert(service.IsOnline && Field<Image>(page, "imgQrCode").Visibility == Visibility.Visible, "Video retry did not restore sharing");
+                int calls = handler.Calls;
+                Complete((Task)Call(page, "ShareMediaAsync", fixture, false));
+                Assert(handler.Calls == calls, "Viewing an existing video QR uploaded it again");
+                File.Delete(Path.ChangeExtension(fixture, null) + "_qr.png");
+            });
             Test("Invalid saved device and capture settings are normalized", () =>
             {
                 var settings = new AppSettings { CameraIndex = -1, PhotoCount = 100, VideoFps = double.NaN, TextElements = null,
@@ -822,6 +888,37 @@ internal static class Program
             await Task.Delay(System.Threading.Timeout.Infinite, token);
             throw new System.Net.Http.HttpRequestException("Simulated disconnected network");
         }
+    }
+    private sealed class StubDriveHttpFactory(StubDriveHandler handler) : Google.Apis.Http.IHttpClientFactory
+    {
+        public Google.Apis.Http.ConfigurableHttpClient CreateHttpClient(Google.Apis.Http.CreateHttpClientArgs args) =>
+            new Google.Apis.Http.ConfigurableHttpClient(new Google.Apis.Http.ConfigurableMessageHandler(handler));
+    }
+    private sealed class StubDriveHandler : System.Net.Http.HttpMessageHandler
+    {
+        public bool Fail;
+        public int Calls;
+        protected override Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request, System.Threading.CancellationToken token)
+        {
+            System.Threading.Interlocked.Increment(ref Calls);
+            var response = new System.Net.Http.HttpResponseMessage(Fail ? System.Net.HttpStatusCode.Forbidden : System.Net.HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = new System.Net.Http.StringContent(Fail
+                    ? "{\"error\":{\"code\":403,\"message\":\"Simulated cloud denial\"}}"
+                    : "{\"id\":\"regression-file\",\"webContentLink\":\"https://example.invalid/photo\"}", System.Text.Encoding.UTF8, "application/json")
+            };
+            if (request.RequestUri.Query.Contains("uploadType=resumable"))
+                response.Headers.Location = new Uri("https://www.googleapis.com/upload/drive/v3/files?upload_id=regression");
+            return Task.FromResult(response);
+        }
+    }
+    private static void Complete(Task task)
+    {
+        var watch = Stopwatch.StartNew();
+        while (!task.IsCompleted && watch.Elapsed.TotalSeconds < 10) Pump(10);
+        Assert(task.IsCompleted, "Sharing did not complete before its test deadline");
+        task.GetAwaiter().GetResult();
     }
     private static IList Photos(PhotoBoothPage page) => Field<IList>(page, "_capturedPhotos");
     private static T Field<T>(object instance, string name) => (T)instance.GetType().GetField(name, PrivateInstance).GetValue(instance);
