@@ -35,6 +35,7 @@ namespace UnifiedPhotoBooth
         private long _latestFrameTime;
         private readonly PreviewFrameBuffer _previewFrames = new PreviewFrameBuffer();
         private string _previewFailure;
+        private IReadOnlyList<Rect> _previewAreas;
         
         private int _currentPhotoIndex = 0;
         private List<Mat> _capturedPhotos;
@@ -126,6 +127,7 @@ namespace UnifiedPhotoBooth
                 if (!_capture.IsOpened())
                     throw new InvalidOperationException("Не удалось открыть камеру. Проверьте настройки.");
 
+                _previewAreas = PhotoLayout.PhotoAreas(SettingsWindow.AppSettings, SettingsWindow.AppSettings.PhotoCount);
                 CameraConfiguration.ConfigurePhoto(_capture);
                 _previewTimer.Interval = PreviewFrameRate.RefreshInterval(SettingsWindow.AppSettings.PreviewFps);
                 _captureCts = new System.Threading.CancellationTokenSource();
@@ -192,7 +194,9 @@ namespace UnifiedPhotoBooth
                         _latestFrame = frame.Clone();
                         _latestFrameTime = Stopwatch.GetTimestamp();
                     }
-                    _previewFrames.PublishPhoto(frame, SettingsWindow.AppSettings.PhotoProcessingMode);
+                    var areas = _previewAreas ?? PhotoLayout.PhotoAreas(SettingsWindow.AppSettings, SettingsWindow.AppSettings.PhotoCount);
+                    int slot = Math.Clamp(System.Threading.Volatile.Read(ref _currentPhotoIndex), 0, areas.Count - 1);
+                    _previewFrames.PublishPhotoArea(frame, SettingsWindow.AppSettings.PhotoProcessingMode, areas[slot]);
                 }
                 catch (Exception ex)
                 {
@@ -527,113 +531,8 @@ namespace UnifiedPhotoBooth
                 }
                 
                 // Настраиваем размер печати по выбранным настройкам
-                double widthCm = SettingsWindow.AppSettings.PrintWidth;
-                double heightCm = SettingsWindow.AppSettings.PrintHeight;
-                // Применяем ориентацию с принудительным выбором
-                var orientationSetting = SettingsWindow.AppSettings.PrintOrientation;
-                bool isLandscape = false;
-                
-                // Для форматов PR всегда используем портретную ориентацию
-                string paperPreset = SettingsWindow.AppSettings.PaperPreset;
-                if (paperPreset != null && paperPreset.StartsWith("PR "))
-                {
-                    // PR форматы всегда в портретной ориентации (высота > ширины)
-                    isLandscape = false;
-                    System.Diagnostics.Debug.WriteLine("Используется портретная ориентация для PR формата");
-                }
-                else
-                {
-                    // Явное применение выбранной ориентации
-                    if (orientationSetting == "Альбом") 
-                    {
-                        isLandscape = true;
-                        System.Diagnostics.Debug.WriteLine("Используется альбомная ориентация по настройкам пользователя");
-                    }
-                    else if (orientationSetting == "Портрет") 
-                    {
-                        isLandscape = false;
-                        System.Diagnostics.Debug.WriteLine("Используется портретная ориентация по настройкам пользователя");
-                    }
-                    else // Авто
-                    {
-                        // Определяем ориентацию по соотношению сторон изображения
-                        isLandscape = bitmapImage.PixelWidth > bitmapImage.PixelHeight;
-                        System.Diagnostics.Debug.WriteLine($"Автоматически выбрана {(isLandscape ? "альбомная" : "портретная")} ориентация по размерам изображения {bitmapImage.PixelWidth}x{bitmapImage.PixelHeight}");
-                    }
-                }
-                // Установка размера страницы с учётом специфичных форматов и ориентации
-                if (paperPreset == "PR 4x6")
-                {
-                    // Используем стандартный размер 4x6 для PR фотопечати
-                    printDialog.PrintTicket.PageMediaSize = new System.Printing.PageMediaSize(
-                        System.Printing.PageMediaSizeName.NorthAmerica4x6);
-                    
-                    // Устанавливаем дополнительные параметры для PR 4x6
-                    printDialog.PrintTicket.OutputColor = System.Printing.OutputColor.Color;
-                    printDialog.PrintTicket.InputBin = System.Printing.InputBin.AutoSelect;
-                    
-                    // Отладочная информация для проверки размеров
-                    var pageMediaSize = printDialog.PrintTicket.PageMediaSize;
-                    System.Diagnostics.Debug.WriteLine($"Установлен формат PR 4x6: ширина={pageMediaSize.Width/100.0} дюймов, высота={pageMediaSize.Height/100.0} дюймов");
-                }
-                else if (paperPreset == "PR 3.5x5")
-                {
-                    // Для 3.5x5 используем точные размеры в пикселях
-                    double width = 3.5 * 96; // 3.5 дюйма в пикселях
-                    double height = 5 * 96;  // 5 дюймов в пикселях
-                    
-                    printDialog.PrintTicket.PageMediaSize = new System.Printing.PageMediaSize(width, height);
-                    System.Diagnostics.Debug.WriteLine($"Установлен формат PR 3.5x5: ширина={width/96.0} дюймов, высота={height/96.0} дюймов");
-                }
-                else if (paperPreset == "PR 4x6 x 2")
-                {
-                    // Для 4x6x2 используем точные размеры в пикселях
-                    double width = 4 * 96;      // 4 дюйма в пикселях
-                    double height = 12 * 96;    // 12 дюймов в пикселях (6*2)
-                    
-                    printDialog.PrintTicket.PageMediaSize = new System.Printing.PageMediaSize(width, height);
-                    System.Diagnostics.Debug.WriteLine($"Установлен формат PR 4x6 x 2: ширина={width/96.0} дюймов, высота={height/96.0} дюймов");
-                }
-                else
-                {
-                    // Для других форматов учитываем выбранную ориентацию
-                    // Если ландшафт, то ширина > высоты, иначе высота > ширины
-                    double width, height;
-                    
-                    if (isLandscape)
-                    {
-                        width = ConvertCmToPixels(Math.Max(widthCm, heightCm));
-                        height = ConvertCmToPixels(Math.Min(widthCm, heightCm));
-                    }
-                    else
-                    {
-                        width = ConvertCmToPixels(Math.Min(widthCm, heightCm));
-                        height = ConvertCmToPixels(Math.Max(widthCm, heightCm));
-                    }
-                    
-                    printDialog.PrintTicket.PageMediaSize = new System.Printing.PageMediaSize(width, height);
-                    System.Diagnostics.Debug.WriteLine($"Установлен пользовательский формат: ширина={width/96.0} см, высота={height/96.0} см, ориентация={orientationSetting}");
-                }
-                // Ориентация страницы в PrintTicket
-                printDialog.PrintTicket.PageOrientation = isLandscape
-                    ? System.Printing.PageOrientation.Landscape
-                    : System.Printing.PageOrientation.Portrait;
-                // Разрешение печати (DPI)
-                int dpi = SettingsWindow.AppSettings.PrintDpi > 0 ? SettingsWindow.AppSettings.PrintDpi : 300;
-                printDialog.PrintTicket.PageResolution = new System.Printing.PageResolution(dpi, dpi);
-
-                // Печать без полей, если пользователь включил растягивание на всю площадь
-                if (SettingsWindow.AppSettings.PrintStretchFull)
-                {
-                    try
-                    {
-                        printDialog.PrintTicket.PageBorderless = System.Printing.PageBorderless.Borderless;
-                    }
-                    catch { /* Некоторые драйверы могут не поддерживать PageBorderless */ }
-                }
-                
-                // Количество копий убрано из пользовательских настроек — по умолчанию 1
-                printDialog.PrintTicket.CopyCount = 1;
+                PhotoPrintSettings.Apply(printDialog.PrintTicket, SettingsWindow.AppSettings,
+                    bitmapImage.PixelWidth, bitmapImage.PixelHeight);
                 
                 // Подгоняем размеры визуала под страницу
                 var capabilities = printDialog.PrintQueue.GetPrintCapabilities(printDialog.PrintTicket);
@@ -774,159 +673,25 @@ namespace UnifiedPhotoBooth
             {
                 if (_capturedPhotos.Count == 0) throw new InvalidOperationException("Нет фотографий для коллажа.");
                 // Создаем коллаж на основе шаблона, если он есть
-                string frameTemplatePath = SettingsWindow.AppSettings.FrameTemplatePath;
-                
-                // Всегда используем фиксированные размеры: 1200x1800, независимо от ориентации
-                int finalWidth = 1200;
-                int finalHeight = 1800;
-                
-                if (!string.IsNullOrEmpty(frameTemplatePath) && File.Exists(frameTemplatePath))
+                var settings = SettingsWindow.AppSettings;
+                var size = PhotoLayout.OutputSize(settings);
+                var areas = PhotoLayout.PhotoAreas(settings, _capturedPhotos.Count);
+                if (PhotoLayout.HasTemplate(settings))
                 {
-                    // Загружаем шаблон
-                    result = Cv2.ImRead(frameTemplatePath);
-                    Mat frameTemplate = result;
-                    
-                    // Масштабируем шаблон до нужного размера, если необходимо
-                    if (frameTemplate.Width != finalWidth || frameTemplate.Height != finalHeight)
-                    {
-                        Cv2.Resize(frameTemplate, frameTemplate, new OpenCvSharp.Size(finalWidth, finalHeight));
-                    }
-                    
-                    // Стандартный подход - фото поверх рамки
-                    result = frameTemplate;
-                    
-                    // Вставляем фотографии в позиции на шаблоне
-                    var positions = SettingsWindow.AppSettings.PhotoPositions;
-                    if (positions == null || positions.Count == 0)
-                        throw new InvalidOperationException("Настройте области фотографий для выбранного шаблона.");
-                    
-                    // Логируем информацию о позициях и фотографиях
-                    System.Diagnostics.Debug.WriteLine($"Создание коллажа: найдено {positions.Count} позиций и {_capturedPhotos.Count} фотографий");
-                    for (int i = 0; i < positions.Count; i++)
-                    {
-                        var pos = positions[i];
-                        System.Diagnostics.Debug.WriteLine($"Позиция {i+1}: X={pos.X}, Y={pos.Y}, Width={pos.Width}, Height={pos.Height}");
-                    }
-                    
-                    // Если позиций меньше, чем фотографий, используем только доступные позиции
-                    int photoCount = Math.Min(_capturedPhotos.Count, positions.Count);
-                    System.Diagnostics.Debug.WriteLine($"Будет размещено {photoCount} фотографий");
-                    
-                    // Вычисляем масштаб для преобразования координат из канвы в финальный размер
-                    double scaleX = (double)finalWidth / frameTemplate.Width;
-                    double scaleY = (double)finalHeight / frameTemplate.Height;
-                    
-                    System.Diagnostics.Debug.WriteLine($"Масштаб: scaleX={scaleX}, scaleY={scaleY}");
-                    System.Diagnostics.Debug.WriteLine($"Размеры шаблона: {frameTemplate.Width}x{frameTemplate.Height}");
-                    System.Diagnostics.Debug.WriteLine($"Финальные размеры: {finalWidth}x{finalHeight}");
-                    
-                    for (int i = 0; i < photoCount; i++)
-                    {
-                        var pos = positions[i];
-                        if (pos == null || !double.IsFinite(pos.X) || !double.IsFinite(pos.Y) ||
-                            !double.IsFinite(pos.Width) || !double.IsFinite(pos.Height) || pos.Width <= 0 || pos.Height <= 0)
-                            throw new InvalidOperationException($"Некорректная область для фото {i + 1}.");
-                        int x = (int)Math.Clamp(pos.X * scaleX, 0, result.Width - 1);
-                        int y = (int)Math.Clamp(pos.Y * scaleY, 0, result.Height - 1);
-                        int width = (int)Math.Clamp(pos.Width * scaleX, 1, result.Width - x);
-                        int height = (int)Math.Clamp(pos.Height * scaleY, 1, result.Height - y);
-                        using var processedPhoto = PhotoImageProcessor.Resize(_capturedPhotos[i], width, height, SettingsWindow.AppSettings.PhotoProcessingMode);
-                        using var roi = new Mat(result, new Rect(x, y, width, height));
-                        processedPhoto.CopyTo(roi);
-                    }
+                    result = Cv2.ImRead(settings.FrameTemplatePath);
+                    if (result.Empty()) throw new InvalidOperationException("Не удалось прочитать рамку.");
+                    Cv2.Resize(result, result, size);
                 }
-                else
+                else result = new Mat(size.Height, size.Width, MatType.CV_8UC3, Scalar.Black);
+
+                for (int i = 0; i < _capturedPhotos.Count; i++)
                 {
-                    // Если шаблона нет, создаем простой коллаж из фотографий
-                    // Создаем пустое изображение для коллажа с соблюдением пропорций
-                    result = new Mat(finalHeight, finalWidth, MatType.CV_8UC3, Scalar.Black);
-                    
-                    // Определяем размер и расположение областей в зависимости от количества фотографий
-                    int cols, rows;
-                    int photoWidth, photoHeight;
-                    int margin = 10; // Отступ между фотографиями в пикселях
-                    
-                    if (_capturedPhotos.Count == 1) {
-                        cols = 1;
-                        rows = 1;
-                        photoWidth = finalWidth - 2 * margin;
-                        photoHeight = finalHeight - 2 * margin;
-                    }
-                    else if (_capturedPhotos.Count == 2) {
-                        cols = 1;
-                        rows = 2;
-                        photoWidth = finalWidth - 2 * margin;
-                        photoHeight = (finalHeight - 3 * margin) / 2;
-                    }
-                    else if (_capturedPhotos.Count == 3) {
-                        // Для 3 фотографий: 2 сверху, 1 по центру снизу
-                        cols = 2;
-                        rows = 2;
-                        photoWidth = (finalWidth - 3 * margin) / 2;
-                        photoHeight = (finalHeight - 3 * margin) / 2;
-                    }
-                    else { // 4 и более фотографий
-                        cols = 2;
-                        rows = 2;
-                        photoWidth = (finalWidth - 3 * margin) / 2;
-                        photoHeight = (finalHeight - 3 * margin) / 2;
-                    }
-                    
-                    // Добавляем фотографии в коллаж
-                    int maxPhotos = Math.Min(_capturedPhotos.Count, cols * rows);
-                    for (int i = 0; i < maxPhotos; i++) {
-                        // Дополнительная проверка на выход за границы массива
-                        if (i >= _capturedPhotos.Count) break;
-                        
-                        int row, col;
-                        
-                        if (_capturedPhotos.Count == 3 && i == 2) {
-                            // Для третьей фотографии при трех фото - помещаем по центру внизу
-                            row = 1;
-                            col = 0;
-                            // Для центрирования используем более широкое фото
-                            var centerPhotoWidth = finalWidth - 2 * margin;
-                            
-                            var photo = _capturedPhotos[i].Clone();
-                            
-                            // Масштабируем фото до нужного размера
-                            Mat processedPhoto = PhotoImageProcessor.Resize(photo, centerPhotoWidth, photoHeight, SettingsWindow.AppSettings.PhotoProcessingMode);
-                            photo.Dispose();
-                            
-                            using var centerRoi = new Mat(result, new OpenCvSharp.Rect(
-                                margin, // центрируем по горизонтали
-                                (rows - 1) * photoHeight + rows * margin,
-                                centerPhotoWidth, 
-                                photoHeight));
-                            
-                            processedPhoto.CopyTo(centerRoi);
-                            processedPhoto.Dispose();
-                            continue;
-                        }
-                        else {
-                            // Для обычного расположения
-                            row = i / cols;
-                            col = i % cols;
-                        }
-                        
-                        var regularPhoto = _capturedPhotos[i].Clone();
-                        
-                        // Масштабируем фото до нужного размера
-                        Mat processedRegularPhoto = PhotoImageProcessor.Resize(regularPhoto, photoWidth, photoHeight, SettingsWindow.AppSettings.PhotoProcessingMode);
-                        regularPhoto.Dispose();
-                        
-                        using var resultRoi = new Mat(result, new OpenCvSharp.Rect(
-                            col * photoWidth + (col + 1) * margin, 
-                            row * photoHeight + (row + 1) * margin, 
-                            photoWidth, 
-                            photoHeight));
-                        
-                        processedRegularPhoto.CopyTo(resultRoi);
-                        processedRegularPhoto.Dispose();
-                    }
+                    var area = areas[i];
+                    using var photo = PhotoImageProcessor.Resize(_capturedPhotos[i], area.Width, area.Height, settings.PhotoProcessingMode);
+                    using var destination = new Mat(result, area);
+                    photo.CopyTo(destination);
                 }
-                
-                // Добавляем текстовые элементы из настроек
+
                 var textElements = SettingsWindow.AppSettings.TextElements;
                 if (textElements != null && textElements.Count > 0)
                 {
@@ -983,7 +748,7 @@ namespace UnifiedPhotoBooth
                             DrawTextWithCustomFont(
                                 result,
                                 textToDisplay,
-                                textElem,
+                                PhotoLayout.OutputText(settings, textElem),
                                 textColor
                             );
                         }

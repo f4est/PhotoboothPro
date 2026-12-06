@@ -106,6 +106,11 @@ namespace UnifiedPhotoBooth
             
             // Инициализируем UI элементы на основе настроек
             InitializeUIFromSettings();
+            cbPhotoOutputOrientation.SelectionChanged += (s, e) => AlignPhotoOutputSize();
+            txtPhotoOutputWidth.TextChanged += (s, e) => UpdatePhotoOutputSummary();
+            txtPhotoOutputHeight.TextChanged += (s, e) => UpdatePhotoOutputSummary();
+            cbPrintOrientation.SelectionChanged += (s, e) => AlignPhotoOutputSize();
+            AlignPhotoOutputSize();
             
             // Подписываемся на события для QR-кода
             InitializeQrCodeEvents();
@@ -146,6 +151,10 @@ namespace UnifiedPhotoBooth
                     txtPrintWidth.Text = (6 * inch).ToString("F2");
                     txtPrintHeight.Text = (4 * inch).ToString("F2");
                     break;
+                case "4x6":
+                    txtPrintWidth.Text = (4 * inch).ToString("F2");
+                    txtPrintHeight.Text = (6 * inch).ToString("F2");
+                    break;
                 case "5x3.5":
                     txtPrintWidth.Text = (5 * inch).ToString("F2");
                     txtPrintHeight.Text = (3.5 * inch).ToString("F2");
@@ -170,44 +179,20 @@ namespace UnifiedPhotoBooth
                     // В форматах PR первое число - это ширина, второе - высота
                     txtPrintWidth.Text = (3.5 * inch).ToString("F2");
                     txtPrintHeight.Text = (5 * inch).ToString("F2");
-                    // Устанавливаем ориентацию на портретную
-                    foreach (ComboBoxItem item in cbPrintOrientation.Items)
-                    {
-                        if (item.Content.ToString() == "Портрет")
-                        {
-                            cbPrintOrientation.SelectedItem = item;
-                            break;
-                        }
-                    }
+
                     break;
                 case "PR 4x6":
                     // В форматах PR первое число - это ширина, второе - высота
                     // Стандартный размер для фотографий 4x6 дюймов (10.16 x 15.24 см)
                     txtPrintWidth.Text = "10.16"; // 4 дюйма точно
                     txtPrintHeight.Text = "15.24"; // 6 дюймов точно
-                    // Устанавливаем ориентацию на портретную
-                    foreach (ComboBoxItem item in cbPrintOrientation.Items)
-                    {
-                        if (item.Content.ToString() == "Портрет")
-                        {
-                            cbPrintOrientation.SelectedItem = item;
-                            break;
-                        }
-                    }
+
                     break;
                 case "PR 4x6 x 2":
                     // В форматах PR первое число - это ширина, второе - высота
                     txtPrintWidth.Text = (4 * inch).ToString("F2");
                     txtPrintHeight.Text = (6 * 2 * inch).ToString("F2");
-                    // Устанавливаем ориентацию на портретную
-                    foreach (ComboBoxItem item in cbPrintOrientation.Items)
-                    {
-                        if (item.Content.ToString() == "Портрет")
-                        {
-                            cbPrintOrientation.SelectedItem = item;
-                            break;
-                        }
-                    }
+
                     break;
                 default:
                     // Не меняем для неизвестных пресетов
@@ -217,6 +202,10 @@ namespace UnifiedPhotoBooth
         
         private void InitializeUIFromSettings()
         {
+            txtPhotoOutputWidth.Text = AppSettings.PhotoOutputWidth.ToString();
+            txtPhotoOutputHeight.Text = AppSettings.PhotoOutputHeight.ToString();
+            cbPhotoOutputOrientation.SelectedValuePath = "Tag";
+            cbPhotoOutputOrientation.SelectedValue = PhotoLayout.NormalizeOrientation(AppSettings.PhotoOutputOrientation);
             cbPreviewFps.SelectedValuePath = "Tag";
             cbPreviewFps.SelectedValue = PreviewFrameRate.Normalize(AppSettings.PreviewFps).ToString(System.Globalization.CultureInfo.InvariantCulture);
             // Заполняем список камер
@@ -769,6 +758,12 @@ namespace UnifiedPhotoBooth
         
         private void BtnSetupPositions_Click(object sender, RoutedEventArgs e)
         {
+            try { ApplyPhotoOutputSettings(); }
+            catch (ArgumentException ex)
+            {
+                MessageBox.Show(ex.Message, "Размер итогового фото", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
             // Проверяем, выбран ли шаблон рамки
             if (string.IsNullOrEmpty(AppSettings.FrameTemplatePath) || !File.Exists(AppSettings.FrameTemplatePath))
             {
@@ -806,9 +801,10 @@ namespace UnifiedPhotoBooth
             mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Строка для кнопок
             
             // Создаем канву для отображения шаблона и областей
-            // Масштабируем канву до фиксированного размера 1200x1800 для соответствия финальному коллажу
-            double canvasWidth = 1200;
-            double canvasHeight = 1800;
+            // Канва использует фактические размеры итогового изображения
+            var outputSize = PhotoLayout.OutputSize(AppSettings);
+            double canvasWidth = outputSize.Width;
+            double canvasHeight = outputSize.Height;
             
             Canvas canvas = new Canvas
             {
@@ -2527,6 +2523,7 @@ namespace UnifiedPhotoBooth
         {
             try
             {
+                ApplyPhotoOutputSettings();
                 AppSettings.PreviewFps = SelectedPreviewFps();
                 // Сохраняем настройки из интерфейса
                 if (cbCameras.SelectedIndex >= 0)
@@ -2697,95 +2694,11 @@ namespace UnifiedPhotoBooth
         // Метод для инициализации позиций фотографий по умолчанию
         private void InitializeDefaultPhotoPositions()
         {
-            try
-            {
-                int photoCount = AppSettings.PhotoCount;
-                // Очищаем существующие позиции
-                AppSettings.PhotoPositions.Clear();
-                
-                // Определяем размер для шаблона 1200x1800
-                double frameWidth = 1200;
-                double frameHeight = 1800;
-                
-                // Параметры отступов
-                double margin = Math.Min(frameWidth, frameHeight) / 20;
-                
-                System.Diagnostics.Debug.WriteLine($"Создаем {photoCount} позиций по умолчанию");
-                
-                // Определяем размер и расположение областей в зависимости от количества фотографий
-                for (int i = 0; i < photoCount; i++)
-                {
-                    double width, height, x, y;
-                    
-                    switch(photoCount)
-                    {
-                        case 1:
-                            // Одна область на весь кадр с отступами
-                            width = frameWidth - 2 * margin;
-                            height = frameHeight - 2 * margin;
-                            x = margin;
-                            y = margin;
-                            break;
-                            
-                        case 2:
-                            // Две области вертикально
-                            width = frameWidth - 2 * margin;
-                            height = (frameHeight - 3 * margin) / 2;
-                            x = margin;
-                            y = margin + i * (height + margin);
-                            break;
-                            
-                        case 3:
-                            // Три области - одна сверху, две снизу
-                            if (i == 0) {
-                                // Верхняя область на всю ширину
-                                width = frameWidth - 2 * margin;
-                                height = (frameHeight - 3 * margin) / 2;
-                                x = margin;
-                                y = margin;
-                            } else {
-                                // Две нижние области
-                                width = (frameWidth - 3 * margin) / 2;
-                                height = (frameHeight - 3 * margin) / 2;
-                                x = margin + (i - 1) * (width + margin);
-                                y = 2 * margin + (frameHeight - 3 * margin) / 2;
-                            }
-                            break;
-                            
-                        case 4:
-                        default:
-                            // Четыре области в сетке 2x2
-                            width = (frameWidth - 3 * margin) / 2;
-                            height = (frameHeight - 3 * margin) / 2;
-                            x = margin + (i % 2) * (width + margin);
-                            y = margin + (i / 2) * (height + margin);
-                            break;
-                    }
-                    
-                    AppSettings.PhotoPositions.Add(new PhotoPosition
-                    {
-                        X = x,
-                        Y = y,
-                        Width = width,
-                        Height = height
-                    });
-                }
-                
-                System.Diagnostics.Debug.WriteLine($"Созданы позиции по умолчанию ({AppSettings.PhotoPositions.Count}):");
-                for (int i = 0; i < AppSettings.PhotoPositions.Count; i++)
-                {
-                    var pos = AppSettings.PhotoPositions[i];
-                    System.Diagnostics.Debug.WriteLine($"Позиция {i+1}: X={pos.X}, Y={pos.Y}, Width={pos.Width}, Height={pos.Height}");
-                }
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Ошибка при создании позиций по умолчанию: {ex.Message}");
-                AppSettings.PhotoPositions = new List<PhotoPosition>();
-            }
+            PhotoLayout.AdaptEditorCoordinates(AppSettings);
+            AppSettings.PhotoPositions = PhotoLayout.DefaultAreas(PhotoLayout.OutputSize(AppSettings), AppSettings.PhotoCount)
+                .Select(area => new PhotoPosition { X = area.X, Y = area.Y, Width = area.Width, Height = area.Height }).ToList();
         }
-        
-        // Метод для инициализации текстовых элементов по умолчанию
+
         private void InitializeDefaultTextElements()
         {
             try
@@ -2798,7 +2711,7 @@ namespace UnifiedPhotoBooth
                 {
                     Type = TextElementType.DateTime,
                     X = 20,
-                    Y = 1780, // Внизу (1800 - 20)
+                    Y = PhotoLayout.OutputSize(AppSettings).Height - 20,
                     FontSize = 1.0,
                     FontFamily = "Arial",
                     IsBold = false,
@@ -3037,6 +2950,52 @@ namespace UnifiedPhotoBooth
                 ? PreviewFrameRate.Normalize(fps) : 30;
         }
 
+        private AppSettings PhotoOutputDraft()
+        {
+            if (!int.TryParse(txtPhotoOutputWidth.Text, out int width) ||
+                !int.TryParse(txtPhotoOutputHeight.Text, out int height) || !PhotoLayout.ValidSize(width, height))
+                throw new ArgumentException("Укажите ширину и высоту от 100 до 8000 пикселей, не более 36 мегапикселей суммарно.");
+            return new AppSettings
+            {
+                PhotoOutputWidth = width, PhotoOutputHeight = height,
+                PhotoOutputOrientation = (cbPhotoOutputOrientation.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "Print",
+                PrintOrientation = (cbPrintOrientation.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? AppSettings.PrintOrientation
+            };
+        }
+
+        private void ApplyPhotoOutputSettings()
+        {
+            var draft = PhotoOutputDraft();
+            var size = PhotoLayout.OutputSize(draft);
+            AppSettings.PhotoOutputWidth = size.Width;
+            AppSettings.PhotoOutputHeight = size.Height;
+            AppSettings.PhotoOutputOrientation = draft.PhotoOutputOrientation;
+            AppSettings.PrintOrientation = draft.PrintOrientation;
+            PhotoLayout.AdaptEditorCoordinates(AppSettings);
+        }
+
+        private void AlignPhotoOutputSize()
+        {
+            try
+            {
+                var size = PhotoLayout.OutputSize(PhotoOutputDraft());
+                txtPhotoOutputWidth.Text = size.Width.ToString();
+                txtPhotoOutputHeight.Text = size.Height.ToString();
+            }
+            catch (ArgumentException) { }
+            UpdatePhotoOutputSummary();
+        }
+
+        private void UpdatePhotoOutputSummary()
+        {
+            try
+            {
+                var size = PhotoLayout.OutputSize(PhotoOutputDraft());
+                txtPhotoOutputSummary.Text = $"Результат: {size.Width} × {size.Height} px. Превью показывает обрезку текущего снимка в коллаже.";
+            }
+            catch (ArgumentException) { txtPhotoOutputSummary.Text = "Введите допустимый размер итогового изображения."; }
+        }
+
         private static bool TryParseDimension(string text, out double value)
         {
             return double.TryParse(text.Replace(',', '.'), System.Globalization.NumberStyles.Float,
@@ -3126,6 +3085,11 @@ namespace UnifiedPhotoBooth
         // Настройки фотобудки
         public int PhotoCount { get; set; } = 4;
         public int PhotoCountdownTime { get; set; } = 3;
+        public int PhotoOutputWidth { get; set; } = 1200;
+        public int PhotoOutputHeight { get; set; } = 1800;
+        public string PhotoOutputOrientation { get; set; } = "Print";
+        public int PhotoLayoutWidth { get; set; } = 1200;
+        public int PhotoLayoutHeight { get; set; } = 1800;
         public string FrameTemplatePath { get; set; }
         public List<PhotoPosition> PhotoPositions { get; set; } = new List<PhotoPosition>();
         public ImageProcessingMode PhotoProcessingMode { get; set; } = ImageProcessingMode.Stretch;

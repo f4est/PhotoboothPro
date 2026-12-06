@@ -180,6 +180,31 @@
                         <ComboBoxItem Content="✂️ Обрезать" ToolTip="Изображение будет обрезано для соответствия пропорциям"/>
                         <ComboBoxItem Content="🔍 Масштабировать" ToolTip="Изображение будет масштабировано с сохранением пропорций"/>
                     </ComboBox>
+                    <TextBlock Text="Ориентация результата:" Grid.Row="5" Grid.Column="0"
+                               VerticalAlignment="Center" Margin="0,0,10,0"/>
+                    <ComboBox x:Name="cbPhotoOutputOrientation" Grid.Row="5" Grid.Column="1"
+                              Margin="0,5" Height="30" VerticalContentAlignment="Center">
+                        <ComboBoxItem Content="Как при печати" Tag="Print"/>
+                        <ComboBoxItem Content="Портрет" Tag="Portrait"/>
+                        <ComboBoxItem Content="Альбом" Tag="Landscape"/>
+                        <ComboBoxItem Content="По указанным размерам" Tag="Dimensions"/>
+                    </ComboBox>
+                    <TextBlock Text="Размер (Ш × В, px):" Grid.Row="6" Grid.Column="0"
+                               VerticalAlignment="Center" Margin="0,0,10,0"/>
+                    <Grid Grid.Row="6" Grid.Column="1" Margin="0,5">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="txtPhotoOutputWidth" Grid.Column="0" Height="30" VerticalContentAlignment="Center"/>
+                        <TextBlock Grid.Column="1" Text=" × " VerticalAlignment="Center"/>
+                        <TextBox x:Name="txtPhotoOutputHeight" Grid.Column="2" Height="30" VerticalContentAlignment="Center"/>
+                    </Grid>
+                    <TextBlock x:Name="txtPhotoOutputSummary" Grid.Row="7" Grid.ColumnSpan="2" Margin="0,5"
+                               TextWrapping="Wrap" Foreground="Gray"/>
+                    <TextBlock Grid.Row="8" Grid.ColumnSpan="2" Margin="0,5" TextWrapping="Wrap" Foreground="Gray"
+                               Text="Поворот входного изображения настраивается отдельно во вкладке «Камера»."/>
                 </Grid>
                 </ScrollViewer>
             </TabItem>
@@ -308,6 +333,7 @@
                                VerticalAlignment="Center" Margin="0,0,10,0"/>
                     <ComboBox x:Name="cbPaperPreset" Grid.Row="4" Grid.Column="1"
                               Margin="0,5" Height="30" VerticalContentAlignment="Center">
+                        <ComboBoxItem Content="4x6" Tag="4x6"/>
                         <ComboBoxItem Content="6x4" Tag="6x4"/>
                         <ComboBoxItem Content="5x3.5" Tag="5x3.5"/>
                         <ComboBoxItem Content="5x5" Tag="5x5"/>
@@ -317,15 +343,8 @@
                         <ComboBoxItem Content="PR 3.5x5" Tag="PR 3.5x5"/>
                         <ComboBoxItem Content="PR 4x6" Tag="PR 4x6"/>
                         <ComboBoxItem Content="PR 4x6 x 2" Tag="PR 4x6 x 2"/>
-                        <ComboBoxItem Content="6x4" Tag="6x4"/>
-                        <ComboBoxItem Content="5x3.5" Tag="5x3.5"/>
-                        <ComboBoxItem Content="5x5" Tag="5x5"/>
-                        <ComboBoxItem Content="5x7" Tag="5x7"/>
-                        <ComboBoxItem Content="6x8" Tag="6x8"/>
-                        <ComboBoxItem Content="6x6" Tag="6x6"/>
-                        <ComboBoxItem Content="PR 3.5x5" Tag="PR 3.5x5"/>
-                        <ComboBoxItem Content="PR 4x6" Tag="PR 4x6"/>
-                        <ComboBoxItem Content="PR 4x6 x 2" Tag="PR 4x6 x 2"/>
+
+                        <ComboBoxItem Content="Свой размер" Tag="Custom"/>
                     </ComboBox>
 
                     <TextBlock Text="Режим обработки изображения (внутри снимка):" Grid.Row="5" Grid.Column="0" 

@@ -26,9 +26,14 @@ namespace UnifiedPhotoBooth
 
         public void PublishPhoto(Mat frame, ImageProcessingMode mode)
         {
-            int width = Math.Min(900, frame.Width);
-            int height = Math.Max(1, (int)Math.Round(width * 2.0 / 3.0));
-            using var preview = PhotoImageProcessor.Resize(frame, width, height, mode);
+            var settings = SettingsWindow.AppSettings;
+            var area = PhotoLayout.PhotoAreas(settings, settings.PhotoCount)[0];
+            PublishPhotoArea(frame, mode, area);
+        }
+
+        public void PublishPhotoArea(Mat frame, ImageProcessingMode mode, Rect area)
+        {
+            using var preview = PhotoImageProcessor.Preview(frame, area, mode);
             Store(preview);
         }
 

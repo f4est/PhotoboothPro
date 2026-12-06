@@ -23,6 +23,36 @@ internal static class Program
         System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
         try
         {
+            if (args.Contains("--settings-layout"))
+            {
+                SettingsWindow.AppSettings = new AppSettings { PrintOrientation = "Альбом", PhotoCount = 1, PhotoProcessingMode = ImageProcessingMode.Crop };
+                var owner = new System.Windows.Window();
+                app.MainWindow = owner;
+                new System.Windows.Interop.WindowInteropHelper(owner).EnsureHandle();
+                var window = new SettingsWindow();
+                Assert(Field<TextBox>(window, "txtPhotoOutputWidth").Text == "1800" && Field<TextBox>(window, "txtPhotoOutputHeight").Text == "1200", "Settings did not display the actual landscape size");
+                var orientation = Field<ComboBox>(window, "cbPhotoOutputOrientation");
+                orientation.SelectedValue = "Dimensions";
+                Field<TextBox>(window, "txtPhotoOutputWidth").Text = "1920";
+                Field<TextBox>(window, "txtPhotoOutputHeight").Text = "1080";
+                Call(window, "ApplyPhotoOutputSettings");
+                Assert(SettingsWindow.AppSettings.PhotoOutputWidth == 1920 && SettingsWindow.AppSettings.PhotoOutputHeight == 1080 && SettingsWindow.AppSettings.PhotoOutputOrientation == "Dimensions", "Settings controls lost the custom resolution");
+                var content = (System.Windows.Controls.Grid)window.Content;
+                content.Children.OfType<TabControl>().Single().SelectedIndex = 1;
+                content.Measure(new System.Windows.Size(1000, 760));
+                content.Arrange(new System.Windows.Rect(0, 0, 1000, 760));
+                content.UpdateLayout();
+                var screenshot = new System.Windows.Media.Imaging.RenderTargetBitmap(1000, 760, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+                screenshot.Render(content);
+                var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+                encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(screenshot));
+                string output = Path.Combine(Directory.GetCurrentDirectory(), "bin", "settings-photo-layout.png");
+                using (var file = File.Create(output)) encoder.Save(file);
+                window.Close();
+                owner.Close();
+                Console.WriteLine("PASS settings controls and layout: " + output);
+                return 0;
+            }
             if (args.Contains("--preview-rates"))
             {
                 foreach (int index in new[] { 0, 1 })
@@ -96,7 +126,7 @@ internal static class Program
                 };
                 Action optimized = () => { Call(buffer, "PublishPhoto", frame, ImageProcessingMode.Stretch); Call(buffer, "TakeLatest"); };
                 foreach (var action in new[] { legacy, optimized }) for (int i = 0; i < 10; i++) action();
-                foreach (var entry in new[] { (Name: "Previous processing (1800x1200)", Action: legacy), (Name: "Optimized processing (900x600)", Action: optimized) })
+                foreach (var entry in new[] { (Name: "Previous processing (1800x1200)", Action: legacy), (Name: "Output-aware preview processing", Action: optimized) })
                 {
                     var watch = Stopwatch.StartNew();
                     for (int i = 0; i < 100; i++) entry.Action();
@@ -117,6 +147,109 @@ internal static class Program
                 return 0;
             }
             string fixture = CreateVideo();
+            Test("Landscape printing produces a landscape saved photo with older settings", () =>
+            {
+                var page = PhotoPage(fixture);
+                SettingsWindow.AppSettings = System.Text.Json.JsonSerializer.Deserialize<AppSettings>("{\"PhotoCount\":1,\"PrintOrientation\":\"Альбом\"}");
+                Photos(page).Add(new Mat(480, 320, MatType.CV_8UC3, new Scalar(30, 90, 150)));
+                string saved = null;
+                try
+                {
+                    Call(page, "ProcessPhotos");
+                    saved = Field<string>(page, "_finalImagePath");
+                    using var image = Cv2.ImRead(saved);
+                    Assert(image.Width == 1800 && image.Height == 1200, "Landscape remained a hard-coded portrait");
+                }
+                finally { if (saved != null) File.Delete(saved); page.SuspendCamera(); }
+            });
+            Test("Custom output sizes and portrait orientation are independent of printer orientation", () =>
+            {
+                var layout = typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.PhotoLayout");
+                var settings = new AppSettings { PhotoOutputWidth = 1920, PhotoOutputHeight = 1080, PhotoOutputOrientation = "Dimensions", PrintOrientation = "Портрет" };
+                var custom = (OpenCvSharp.Size)layout.GetMethod("OutputSize").Invoke(null, new object[] { settings });
+                Assert(custom.Width == 1920 && custom.Height == 1080, "Custom dimensions were overridden by the printer");
+                settings.PhotoOutputOrientation = "Portrait";
+                var portrait = (OpenCvSharp.Size)layout.GetMethod("OutputSize").Invoke(null, new object[] { settings });
+                Assert(portrait.Width == 1080 && portrait.Height == 1920, "Portrait dimensions were not swapped");
+                settings.PhotoOutputOrientation = "Dimensions";
+                settings.PhotoOutputWidth = settings.PhotoOutputHeight = 1600;
+                var square = (OpenCvSharp.Size)layout.GetMethod("OutputSize").Invoke(null, new object[] { settings });
+                Assert(square.Width == 1600 && square.Height == 1600, "Square output was forced into a photo-paper ratio");
+                var restored = System.Text.Json.JsonSerializer.Deserialize<AppSettings>(System.Text.Json.JsonSerializer.Serialize(settings));
+                var persisted = (OpenCvSharp.Size)layout.GetMethod("OutputSize").Invoke(null, new object[] { restored });
+                Assert(persisted == square, "Custom output geometry did not survive settings persistence");
+            });
+            Test("Preview crop matches saved content for horizontal and vertical camera frames", () =>
+            {
+                var processor = typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.PhotoImageProcessor");
+                var layout = typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.PhotoLayout");
+                foreach (var sourceSize in new[] { new OpenCvSharp.Size(480, 320), new OpenCvSharp.Size(320, 480) })
+                foreach (string orientation in new[] { "Portrait", "Landscape", "Dimensions" })
+                {
+                    var page = PhotoPage(fixture);
+                    var settings = SettingsWindow.AppSettings;
+                    settings.PhotoCount = 1;
+                    settings.PhotoOutputOrientation = orientation;
+                    if (orientation == "Dimensions") settings.PhotoOutputWidth = settings.PhotoOutputHeight = 1600;
+                    settings.PhotoProcessingMode = ImageProcessingMode.Crop;
+                    settings.TextElements.Add(new UnifiedPhotoBooth.TextElement { Enabled = false });
+                    using var source = new Mat(sourceSize.Height, sourceSize.Width, MatType.CV_8UC3);
+                    for (int y = 0; y < source.Height; y++)
+                        for (int x = 0; x < source.Width; x++) source.Set(y, x, new Vec3b((byte)(x * 255 / source.Width), (byte)(y * 255 / source.Height), 128));
+                    Photos(page).Add(source.Clone());
+                    var areas = (IReadOnlyList<OpenCvSharp.Rect>)layout.GetMethod("PhotoAreas").Invoke(null, new object[] { settings, 1 });
+                    using var preview = (Mat)processor.GetMethod("Preview").Invoke(null, new object[] { source, areas[0], ImageProcessingMode.Crop });
+                    using var collage = (Mat)Call(page, "CreateCollage");
+                    using var content = new Mat(collage, areas[0]);
+                    using var reduced = new Mat();
+                    Cv2.Resize(content, reduced, preview.Size());
+                    Assert(Cv2.Norm(preview, reduced, NormTypes.INF) <= 2, "Preview and saved photo have different crops");
+                    page.SuspendCamera();
+                }
+            });
+            Test("Collage slots stay within the output and preview uses the current slot ratio", () =>
+            {
+                var layout = typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.PhotoLayout");
+                foreach (string orientation in new[] { "Portrait", "Landscape" })
+                for (int count = 1; count <= 4; count++)
+                {
+                    var settings = new AppSettings { PhotoCount = count, PhotoOutputOrientation = orientation };
+                    var size = (OpenCvSharp.Size)layout.GetMethod("OutputSize").Invoke(null, new object[] { settings });
+                    var areas = (IReadOnlyList<OpenCvSharp.Rect>)layout.GetMethod("PhotoAreas").Invoke(null, new object[] { settings, count });
+                    Assert(areas.Count == count && areas.All(a => a.X >= 0 && a.Y >= 0 && a.Right <= size.Width && a.Bottom <= size.Height), "Collage slot is out of bounds");
+                    if (count == 3) Assert(areas[0].Width * areas[2].Height != areas[2].Width * areas[0].Height, "Test needs different slot ratios");
+                }
+            });
+            Test("Template coordinates scale once when output orientation changes", () =>
+            {
+                string path = Path.Combine(TempDir, "frame.png");
+                using var template = new Mat(180, 120, MatType.CV_8UC3, Scalar.White);
+                Cv2.ImWrite(path, template);
+                var settings = new AppSettings { PhotoCount = 1, PhotoOutputOrientation = "Landscape", FrameTemplatePath = path };
+                settings.PhotoPositions.Add(new PhotoPosition { X = 100, Y = 200, Width = 400, Height = 600 });
+                var layout = typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.PhotoLayout");
+                var before = ((IReadOnlyList<OpenCvSharp.Rect>)layout.GetMethod("PhotoAreas").Invoke(null, new object[] { settings, 1 }))[0];
+                layout.GetMethod("AdaptEditorCoordinates").Invoke(null, new object[] { settings });
+                var after = ((IReadOnlyList<OpenCvSharp.Rect>)layout.GetMethod("PhotoAreas").Invoke(null, new object[] { settings, 1 }))[0];
+                layout.GetMethod("AdaptEditorCoordinates").Invoke(null, new object[] { settings });
+                var again = ((IReadOnlyList<OpenCvSharp.Rect>)layout.GetMethod("PhotoAreas").Invoke(null, new object[] { settings, 1 }))[0];
+                Assert(before == after && after == again && settings.PhotoLayoutWidth == 1800 && settings.PhotoLayoutHeight == 1200, "Template was scaled twice");
+            });
+            Test("Print orientation is applied once and centimetres are converted correctly", () =>
+            {
+                var printing = typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.PhotoPrintSettings");
+                var settings = new AppSettings { PrintOrientation = "Альбом", PaperPreset = "Custom" };
+                var ticket = new System.Printing.PrintTicket();
+                printing.GetMethod("Apply").Invoke(null, new object[] { ticket, settings, 1200, 1800 });
+                Assert(ticket.PageOrientation == System.Printing.PageOrientation.Landscape, "Explicit landscape was ignored");
+                Assert(Math.Abs(ticket.PageMediaSize.Width.Value - 384) < 0.01 && Math.Abs(ticket.PageMediaSize.Height.Value - 576) < 0.01, "Paper was rotated twice or centimetres were treated as inches");
+                settings.PaperPreset = "PR 4x6";
+                printing.GetMethod("Apply").Invoke(null, new object[] { ticket, settings, 1200, 1800 });
+                Assert(ticket.PageOrientation == System.Printing.PageOrientation.Landscape, "PR paper silently forced portrait");
+                settings.PaperPreset = "PR 3.5x5";
+                printing.GetMethod("Apply").Invoke(null, new object[] { ticket, settings, 1200, 1800 });
+                Assert(ticket.PageMediaSize.Width == 336 && ticket.PageMediaSize.Height == 480, "Legacy PR paper size was lost");
+            });
             Test("Photo camera negotiation preserves MJPEG after changing size and FPS", () =>
             {
                 var mode = new Dictionary<VideoCaptureProperties, double>();
@@ -387,9 +520,11 @@ internal static class Program
             });
             Test("Invalid saved device and capture settings are normalized", () =>
             {
-                var settings = new AppSettings { CameraIndex = -1, PhotoCount = 100, VideoFps = double.NaN, TextElements = null };
+                var settings = new AppSettings { CameraIndex = -1, PhotoCount = 100, VideoFps = double.NaN, TextElements = null,
+                    PhotoOutputWidth = int.MaxValue, PhotoLayoutWidth = 0, PhotoOutputOrientation = "unknown" };
                 typeof(SettingsManager).GetMethod("ValidateSettings", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { settings });
                 Assert(settings.CameraIndex == 0 && settings.PhotoCount == 4 && settings.VideoFps == 30 && settings.TextElements != null, "Invalid settings survived validation");
+                Assert(settings.PhotoOutputWidth == 1200 && settings.PhotoOutputHeight == 1800 && settings.PhotoLayoutWidth == 1200 && settings.PhotoOutputOrientation == "Print", "Invalid output geometry survived validation");
             });
             Test("External process timeout remains effective with redirected stderr", () =>
             {

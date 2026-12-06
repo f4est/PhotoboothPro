@@ -141,6 +141,17 @@ namespace UnifiedPhotoBooth
             if (settings.CameraIndex < 0) settings.CameraIndex = 0;
             if (settings.MicrophoneIndex < 0) settings.MicrophoneIndex = 0;
             settings.PreviewFps = PreviewFrameRate.Normalize(settings.PreviewFps);
+            settings.PhotoOutputOrientation = PhotoLayout.NormalizeOrientation(settings.PhotoOutputOrientation);
+            if (!PhotoLayout.ValidSize(settings.PhotoOutputWidth, settings.PhotoOutputHeight))
+            {
+                settings.PhotoOutputWidth = 1200;
+                settings.PhotoOutputHeight = 1800;
+            }
+            if (!PhotoLayout.ValidSize(settings.PhotoLayoutWidth, settings.PhotoLayoutHeight))
+            {
+                settings.PhotoLayoutWidth = 1200;
+                settings.PhotoLayoutHeight = 1800;
+            }
             if (!double.IsFinite(settings.VideoFps) || settings.VideoFps < 1 || settings.VideoFps > 120) settings.VideoFps = 30;
             settings.TextElements ??= new System.Collections.Generic.List<TextElement>();
             if (settings.PhotoCountdownTime <= 0) settings.PhotoCountdownTime = 3;

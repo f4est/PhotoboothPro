@@ -5,6 +5,26 @@ namespace UnifiedPhotoBooth
 {
     internal static class PhotoImageProcessor
     {
+        public static Rect CropBounds(Mat source, int targetWidth, int targetHeight)
+        {
+            double ratio = (double)targetWidth / targetHeight;
+            int width = Math.Clamp((int)Math.Round(source.Height * ratio), 1, source.Width);
+            int height = Math.Clamp((int)Math.Round(source.Width / ratio), 1, source.Height);
+            return new Rect((source.Width - width) / 2, (source.Height - height) / 2, width, height);
+        }
+
+        public static Mat Preview(Mat source, Rect area, ImageProcessingMode mode)
+        {
+            double scale = Math.Min(1.0, 900.0 / Math.Max(area.Width, area.Height));
+            int width = Math.Max(1, (int)Math.Round(area.Width * scale));
+            int height = Math.Max(1, (int)Math.Round(area.Height * scale));
+            if (mode != ImageProcessingMode.Crop) return Resize(source, width, height, mode);
+            using var cropped = new Mat(source, CropBounds(source, area.Width, area.Height));
+            var result = new Mat();
+            try { Cv2.Resize(cropped, result, new Size(width, height)); return result; }
+            catch { result.Dispose(); throw; }
+        }
+
         public static Mat Resize(Mat source, int width, int height, ImageProcessingMode mode)
         {
             if (source == null || source.Empty()) throw new ArgumentException("Пустое изображение.", nameof(source));
@@ -30,10 +50,7 @@ namespace UnifiedPhotoBooth
                 }
                 else
                 {
-                    double ratio = (double)width / height;
-                    int cropWidth = Math.Clamp((int)Math.Round(source.Height * ratio), 1, source.Width);
-                    int cropHeight = Math.Clamp((int)Math.Round(source.Width / ratio), 1, source.Height);
-                    using var cropped = new Mat(source, new Rect((source.Width - cropWidth) / 2, (source.Height - cropHeight) / 2, cropWidth, cropHeight));
+                    using var cropped = new Mat(source, CropBounds(source, width, height));
                     Cv2.Resize(cropped, result, new Size(width, height));
                 }
                 return result;
