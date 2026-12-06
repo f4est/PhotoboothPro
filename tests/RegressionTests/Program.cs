@@ -1,4 +1,4 @@
-using System.Collections;
+﻿using System.Collections;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -23,6 +23,40 @@ internal static class Program
         System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
         try
         {
+            if (args.Contains("--camera-fps"))
+            {
+                foreach (int index in new[] { 0, 1 })
+                {
+                    foreach (string preset in new[] { "video defaults", "previous photo config", "fixed photo config" })
+                    {
+                        using var camera = new VideoCapture(index, VideoCaptureAPIs.DSHOW);
+                        Assert(camera.IsOpened(), $"Camera {index} could not be opened");
+                        if (preset == "previous photo config")
+                        {
+                            camera.Set(VideoCaptureProperties.FourCC, VideoWriter.FourCC('M', 'J', 'P', 'G'));
+                            camera.Set(VideoCaptureProperties.FrameWidth, 1920);
+                            camera.Set(VideoCaptureProperties.FrameHeight, 1080);
+                            camera.Set(VideoCaptureProperties.Fps, 30);
+                        }
+                        if (preset == "fixed photo config")
+                            typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.CameraConfiguration").GetMethod("ConfigurePhoto").Invoke(null, new object[] { camera });
+                        using var frame = new Mat();
+                        for (int i = 0; i < 5; i++) Assert(camera.Read(frame), "No camera frame");
+                        var watch = Stopwatch.StartNew();
+                        int count = 0;
+                        while (count < 45 && watch.Elapsed.TotalSeconds < 5)
+                        {
+                            Assert(camera.Read(frame) && !frame.Empty(), "No camera frame");
+                            count++;
+                        }
+                        int code = (int)camera.Get(VideoCaptureProperties.FourCC);
+                        string fourcc = new string(Enumerable.Range(0, 4).Select(n => (char)((code >> (8 * n)) & 255)).ToArray());
+                        if (fourcc.Any(c => c < 32 || c > 126)) fourcc = $"0x{code:X8}";
+                        Console.WriteLine($"Camera {index}, {preset}: {frame.Width}x{frame.Height}, codec={fourcc}, reported={camera.Get(VideoCaptureProperties.Fps):F1}, measured={count / watch.Elapsed.TotalSeconds:F1} FPS");
+                    }
+                }
+                return 0;
+            }
             if (args.Contains("--preview-benchmark"))
             {
                 using var frame = new Mat(1080, 1920, MatType.CV_8UC3, new Scalar(30, 90, 150));
@@ -57,6 +91,25 @@ internal static class Program
                 return 0;
             }
             string fixture = CreateVideo();
+            Test("Photo camera negotiation preserves MJPEG after changing size and FPS", () =>
+            {
+                var mode = new Dictionary<VideoCaptureProperties, double>();
+                int rawFormat = VideoWriter.FourCC('Y', 'U', 'Y', '2');
+                Func<VideoCaptureProperties, double, bool> set = (property, value) =>
+                {
+                    // Model DirectShow rebuilding the stream without the earlier FourCC.
+                    if (property != VideoCaptureProperties.FourCC) mode[VideoCaptureProperties.FourCC] = rawFormat;
+                    mode[property] = value;
+                    return true;
+                };
+                var configuration = typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.CameraConfiguration");
+                configuration.GetMethod("ConfigurePhotoProperties", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { set });
+                Assert(mode[VideoCaptureProperties.FrameWidth] == 1920 && mode[VideoCaptureProperties.FrameHeight] == 1080,
+                    "Full HD photo resolution changed");
+                Assert(mode[VideoCaptureProperties.Fps] == 30, "Preview did not request 30 FPS");
+                Assert(mode[VideoCaptureProperties.FourCC] == VideoWriter.FourCC('M', 'J', 'P', 'G'),
+                    "Stream negotiation reverted to the slow raw format");
+            });
             Test("Reset during photo countdown", () =>
             {
                 var page = PhotoPage(fixture);

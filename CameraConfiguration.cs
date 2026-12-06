@@ -1,3 +1,4 @@
+using System;
 using OpenCvSharp;
 
 namespace UnifiedPhotoBooth
@@ -6,12 +7,17 @@ namespace UnifiedPhotoBooth
     {
         public static void ConfigurePhoto(VideoCapture camera)
         {
-            // Compressed USB transport permits full HD at normal preview rates on many webcams.
-            // Unsupported requests are ignored by DirectShow, including virtual DSLR cameras.
-            camera.Set(VideoCaptureProperties.FourCC, VideoWriter.FourCC('M', 'J', 'P', 'G'));
-            camera.Set(VideoCaptureProperties.FrameWidth, 1920);
-            camera.Set(VideoCaptureProperties.FrameHeight, 1080);
-            camera.Set(VideoCaptureProperties.Fps, 30);
+            ConfigurePhotoProperties((property, value) => camera.Set(property, value));
+        }
+
+        internal static void ConfigurePhotoProperties(Func<VideoCaptureProperties, double, bool> setProperty)
+        {
+            // OpenCV's DirectShow backend recreates the stream when dimensions or FPS change.
+            // Those operations can discard the previous pixel format, so FourCC must be last.
+            setProperty(VideoCaptureProperties.FrameWidth, 1920);
+            setProperty(VideoCaptureProperties.FrameHeight, 1080);
+            setProperty(VideoCaptureProperties.Fps, 30);
+            setProperty(VideoCaptureProperties.FourCC, VideoWriter.FourCC('M', 'J', 'P', 'G'));
         }
     }
 }
