@@ -19,6 +19,7 @@ namespace UnifiedPhotoBooth
         {
             try
             {
+                ValidateSettings(settings);
                 System.Diagnostics.Debug.WriteLine($"Сохранение настроек. Индекс камеры: {settings.CameraIndex}");
                 
                 System.Diagnostics.Debug.WriteLine($"Сохранение настроек. Индекс камеры: {settings.CameraIndex}");
@@ -48,14 +49,7 @@ namespace UnifiedPhotoBooth
                 // Проверяем что временный файл создан успешно
                 if (File.Exists(tempPath) && new FileInfo(tempPath).Length > 0)
                 {
-                    // Заменяем старый файл новым
-                    if (File.Exists(SettingsFilePath))
-                    {
-                        File.Delete(SettingsFilePath);
-                        System.Diagnostics.Debug.WriteLine("Удален старый файл настроек");
-                    }
-                    
-                    File.Move(tempPath, SettingsFilePath);
+                    File.Move(tempPath, SettingsFilePath, overwrite: true);
                     System.Diagnostics.Debug.WriteLine($"Настройки успешно сохранены в {SettingsFilePath}");
                     return true;
                 }
@@ -143,7 +137,11 @@ namespace UnifiedPhotoBooth
             }
             
             // Проверяем корректность числовых параметров
-            if (settings.PhotoCount <= 0) settings.PhotoCount = 4;
+            if (settings.PhotoCount < 1 || settings.PhotoCount > 4) settings.PhotoCount = 4;
+            if (settings.CameraIndex < 0) settings.CameraIndex = 0;
+            if (settings.MicrophoneIndex < 0) settings.MicrophoneIndex = 0;
+            if (!double.IsFinite(settings.VideoFps) || settings.VideoFps < 1 || settings.VideoFps > 120) settings.VideoFps = 30;
+            settings.TextElements ??= new System.Collections.Generic.List<TextElement>();
             if (settings.PhotoCountdownTime <= 0) settings.PhotoCountdownTime = 3;
             if (settings.VideoCountdownTime <= 0) settings.VideoCountdownTime = 3;
             if (settings.RecordingDuration <= 0) settings.RecordingDuration = 15;
@@ -185,4 +183,4 @@ namespace UnifiedPhotoBooth
             return SettingsFilePath;
         }
     }
-} 
+}

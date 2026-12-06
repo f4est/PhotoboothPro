@@ -226,7 +226,7 @@ namespace UnifiedPhotoBooth
         {
             if (!_isOnline)
             {
-                return await SaveLocalFileAsync(filePath, folderName);
+                throw new InvalidOperationException("Google Drive недоступен. Файл сохранён локально; повторите загрузку после подключения.");
             }
             
             try
@@ -258,7 +258,7 @@ namespace UnifiedPhotoBooth
                 {
                     var uploadRequest = _driveService.Files.Create(fileMetadataUpload, stream, "");
                     uploadRequest.Fields = "id, webContentLink";
-                    await Task.Run(() => uploadRequest.Upload());
+                    CheckUpload(await Task.Run(() => uploadRequest.Upload()));
                     
                     var uploadedFile = uploadRequest.ResponseBody;
                     universalFileId = uploadedFile.Id;
@@ -296,7 +296,7 @@ namespace UnifiedPhotoBooth
                     using (var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                     {
                         var eventUploadRequest = _driveService.Files.Create(eventFileMetadata, stream, "");
-                        await Task.Run(() => eventUploadRequest.Upload());
+                        CheckUpload(await Task.Run(() => eventUploadRequest.Upload()));
                     }
                 }
                 
@@ -317,7 +317,7 @@ namespace UnifiedPhotoBooth
                 using (var stream = new FileStream(qrFilePath, FileMode.Open))
                 {
                     var qrUploadRequest = _driveService.Files.Create(qrFileMetadata, stream, "image/png");
-                    await Task.Run(() => qrUploadRequest.Upload());
+                    CheckUpload(await Task.Run(() => qrUploadRequest.Upload()));
                 }
                 
                 return new UploadResult
@@ -330,20 +330,7 @@ namespace UnifiedPhotoBooth
             }
             catch (Exception ex)
             {
-                // Логирование ошибки
-                Console.WriteLine($"Ошибка при загрузке фото: {ex.Message}");
-                
-                // В случае ошибки создаем QR-код, ведущий на Google Drive
-                string googleDriveUrl = $"https://drive.google.com/drive/folders/{UNIVERSAL_FOLDER_ID}";
-                Bitmap qrCode = GenerateQrCode(googleDriveUrl);
-                
-                return new UploadResult
-                {
-                    FileId = null,
-                    FolderId = UNIVERSAL_FOLDER_ID,
-                    QrCode = qrCode,
-                    Url = googleDriveUrl
-                };
+                throw new IOException("Не удалось загрузить файл в Google Drive. Локальный файл сохранён.", ex);
             }
         }
 
@@ -352,7 +339,7 @@ namespace UnifiedPhotoBooth
         {
             if (!_isOnline)
             {
-                return await SaveLocalFileAsync(filePath, folderName);
+                throw new InvalidOperationException("Google Drive недоступен. Файл сохранён локально; повторите загрузку после подключения.");
             }
             
             try
@@ -384,7 +371,7 @@ namespace UnifiedPhotoBooth
                 {
                     var uploadRequest = _driveService.Files.Create(fileMetadataUpload, stream, "video/mp4");
                     uploadRequest.Fields = "id, webContentLink";
-                    await Task.Run(() => uploadRequest.Upload());
+                    CheckUpload(await Task.Run(() => uploadRequest.Upload()));
                     
                     var uploadedFile = uploadRequest.ResponseBody;
                     universalFileId = uploadedFile.Id;
@@ -422,7 +409,7 @@ namespace UnifiedPhotoBooth
                     using (var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                     {
                         var eventUploadRequest = _driveService.Files.Create(eventFileMetadata, stream, "video/mp4");
-                        await Task.Run(() => eventUploadRequest.Upload());
+                        CheckUpload(await Task.Run(() => eventUploadRequest.Upload()));
                     }
                 }
                 
@@ -443,7 +430,7 @@ namespace UnifiedPhotoBooth
                 using (var stream = new FileStream(qrFilePath, FileMode.Open))
                 {
                     var qrUploadRequest = _driveService.Files.Create(qrFileMetadata, stream, "image/png");
-                    await Task.Run(() => qrUploadRequest.Upload());
+                    CheckUpload(await Task.Run(() => qrUploadRequest.Upload()));
                 }
                 
                 return new UploadResult
@@ -456,20 +443,7 @@ namespace UnifiedPhotoBooth
             }
             catch (Exception ex)
             {
-                // Логирование ошибки
-                Console.WriteLine($"Ошибка при загрузке видео: {ex.Message}");
-                
-                // В случае ошибки создаем QR-код, ведущий на Google Drive
-                string googleDriveUrl = $"https://drive.google.com/drive/folders/{UNIVERSAL_FOLDER_ID}";
-                Bitmap qrCode = GenerateQrCode(googleDriveUrl);
-                
-                return new UploadResult
-                {
-                    FileId = null,
-                    FolderId = UNIVERSAL_FOLDER_ID,
-                    QrCode = qrCode,
-                    Url = googleDriveUrl
-                };
+                throw new IOException("Не удалось загрузить файл в Google Drive. Локальный файл сохранён.", ex);
             }
         }
 
@@ -494,7 +468,7 @@ namespace UnifiedPhotoBooth
                     {
                         var eventUploadRequest = _driveService.Files.Create(eventFileMetadata, stream, "");
                         eventUploadRequest.Fields = "id, webContentLink";
-                        await Task.Run(() => eventUploadRequest.Upload());
+                        CheckUpload(await Task.Run(() => eventUploadRequest.Upload()));
                         
                         // Сохраняем идентификатор файла для возможного удаления при ошибке
                         fileId = eventUploadRequest.ResponseBody.Id;
@@ -526,7 +500,7 @@ namespace UnifiedPhotoBooth
                 {
                     var uploadRequest = _driveService.Files.Create(fileMetadataUpload, stream, "");
                     uploadRequest.Fields = "id, webContentLink";
-                    await Task.Run(() => uploadRequest.Upload());
+                    CheckUpload(await Task.Run(() => uploadRequest.Upload()));
                     
                     var uploadedFile = uploadRequest.ResponseBody;
                     universalFileId = uploadedFile.Id;
@@ -643,6 +617,12 @@ namespace UnifiedPhotoBooth
         }
 
         // Генерация QR-кода
+        private static void CheckUpload(Google.Apis.Upload.IUploadProgress progress)
+        {
+            if (progress.Status != Google.Apis.Upload.UploadStatus.Completed)
+                throw new IOException("Google Drive не подтвердил загрузку файла.", progress.Exception);
+        }
+
         private Bitmap GenerateQrCode(string content)
         {
             // Получаем настройки QR-кода из SettingsWindow
@@ -793,4 +773,4 @@ namespace UnifiedPhotoBooth
         public string DownloadUrl { get; set; }
         public string ThumbnailUrl { get; set; }
     }
-} 
+}

@@ -31,7 +31,11 @@ namespace UnifiedPhotoBooth
         private System.Threading.Tasks.Task _captureTask;
         
         private VideoWriter _videoWriter;
-        private bool _isRecording;
+        private volatile bool _isRecording;
+        private readonly CaptureSession _session = new CaptureSession();
+        private Task _previewStopTask = Task.CompletedTask;
+        private bool _isProcessing;
+        private bool _resumeResult;
         private string _recordingFilePath;
         private string _lastUniversalFolderId;
         
@@ -122,19 +126,18 @@ namespace UnifiedPhotoBooth
             return "Неизвестное событие";
         }
         
-        private void VideoBoothPage_Loaded(object sender, RoutedEventArgs e)
+        private async void VideoBoothPage_Loaded(object sender, RoutedEventArgs e)
         {
-            StartPreview();
+            await _previewStopTask;
+            if (!IsLoaded) return;
+            ResumeCamera();
         }
         
-        private void VideoBoothPage_Unloaded(object sender, RoutedEventArgs e)
+        private async void VideoBoothPage_Unloaded(object sender, RoutedEventArgs e)
         {
-            if (_isRecording)
-            {
-                StopRecording();
-            }
-            
-            StopPreview();
+            CancelCountdown();
+            CleanupRecording();
+            await StopPreviewAsync();
             
             mediaPlayer.Stop();
             mediaPlayer.Source = null;
@@ -144,45 +147,95 @@ namespace UnifiedPhotoBooth
         {
             try
             {
-                _capture = new VideoCapture(SettingsWindow.AppSettings.CameraIndex);
+                if (_capture != null) return;
+                _capture = new VideoCapture(SettingsWindow.AppSettings.CameraIndex, VideoCaptureAPIs.DSHOW);
                 if (!_capture.IsOpened())
                 {
+                    _capture.Dispose();
+                    _capture = null;
                     ShowError("Не удалось открыть камеру. Проверьте настройки.");
                     return;
                 }
 
                 _captureCts = new System.Threading.CancellationTokenSource();
-                _captureTask = System.Threading.Tasks.Task.Run(() => CaptureLoop(_captureCts.Token));
+                var token = _captureCts.Token;
+                var camera = _capture;
+                _captureTask = Task.Run(() => CaptureLoop(camera, token));
 
                 ShowStatus("Готов к записи", "Нажмите 'Начать запись', чтобы записать видео");
             }
             catch (Exception ex)
             {
+                _capture?.Dispose();
+                _capture = null;
                 ShowError($"Ошибка при запуске предпросмотра: {ex.Message}");
             }
         }
         
-        private void StopPreview()
+        private Task StopPreviewAsync()
         {
-            _captureCts?.Cancel();
-            try { _captureTask?.Wait(500); } catch {}
-            _captureTask = null;
-
-            _capture?.Dispose();
+            if (_capture == null) return _previewStopTask;
+            var source = _captureCts;
+            var camera = _capture;
+            var captureTask = _captureTask;
+            source?.Cancel();
             _capture = null;
+            _captureTask = null;
+            _captureCts = null;
+            _previewStopTask = ReleaseCameraAsync();
+            return _previewStopTask;
+
+            async Task ReleaseCameraAsync()
+            {
+                try { if (captureTask != null) await captureTask; }
+                finally
+                {
+                    camera.Dispose();
+                    source?.Dispose();
+                    lock (_frameLock) { _lastFrame?.Dispose(); _lastFrame = null; }
+                }
+            }
+        }
+
+        public async Task SuspendCameraAsync()
+        {
+            _resumeResult = !_isRecording && !_isProcessing && !_countdownTimer.IsEnabled &&
+                !string.IsNullOrEmpty(_recordingFilePath) && File.Exists(_recordingFilePath);
+            CancelCountdown();
+            CleanupRecording();
+            mediaPlayer.Stop();
+            await StopPreviewAsync();
+        }
+
+        public void ResumeCamera()
+        {
+            StartPreview();
+            if (_resumeResult)
+            {
+                _resumeResult = false;
+                _session.Start();
+                FinalizeVideoProcessing();
+            }
+        }
+
+        private void CancelCountdown()
+        {
+            _countdownTimer.Stop();
+            _onCountdownComplete = null;
+            txtCountdown.Visibility = Visibility.Collapsed;
+            _session.Cancel();
         }
         
 
         
         private void RecordingFrameTimer_Tick(object state)
         {
-            if (!_isRecording || _videoWriter == null || !_videoWriter.IsOpened())
-                return;
-            
             try
             {
                 lock (_frameLock)
                 {
+                    if (state is System.Threading.CancellationToken token && token.IsCancellationRequested) return;
+                    if (!_isRecording || _videoWriter == null || !_videoWriter.IsOpened()) return;
                     if (_lastFrame != null && !_lastFrame.Empty())
                     {
                         // Записываем кадр в видео
@@ -209,25 +262,25 @@ namespace UnifiedPhotoBooth
             }
         }
         
-        private void CaptureLoop(System.Threading.CancellationToken token)
+        private void CaptureLoop(VideoCapture camera, System.Threading.CancellationToken token)
         {
             // Определяем целевой FPS для предпросмотра и записи
             double cameraFps = SettingsWindow.AppSettings.VideoFps;
             if (cameraFps <= 0)
             {
-                cameraFps = _capture.Get(OpenCvSharp.VideoCaptureProperties.Fps);
+                cameraFps = camera.Get(OpenCvSharp.VideoCaptureProperties.Fps);
                 if (cameraFps <= 0) cameraFps = 30.0;
             }
 
             var frameInterval = TimeSpan.FromMilliseconds(System.Math.Max(1, 1000.0 / cameraFps));
 
-            while (!token.IsCancellationRequested && _capture != null && _capture.IsOpened())
+            while (!token.IsCancellationRequested && camera.IsOpened())
             {
                 try
                 {
                     using (var frame = new Mat())
                     {
-                        if (!_capture.Read(frame) || frame.Empty())
+                        if (!camera.Read(frame) || frame.Empty())
                         {
                             System.Threading.Thread.Sleep(1);
                             continue;
@@ -242,14 +295,11 @@ namespace UnifiedPhotoBooth
                         Mat processed = AdjustAspectRatio(frame, 1200.0 / 1800.0);
                         ApplyOverlay(processed);
 
-                        // Пишем кадр сразу при захвате — без потери кадров
-                        if (_isRecording && _videoWriter != null && _videoWriter.IsOpened())
+                        // The writer timer consumes this buffer at the configured frame rate.
+                        lock (_frameLock)
                         {
-                            var recMat = new Mat();
-                            Cv2.Resize(processed, recMat, _videoWriter.FrameSize);
-                            _videoWriter.Write(recMat);
-                            recMat.Dispose();
-                            _framesRecorded++;
+                            _lastFrame?.Dispose();
+                            _lastFrame = processed.Clone();
                         }
 
                         // Обновляем предпросмотр всегда (не ограничиваем частотой)
@@ -261,8 +311,8 @@ namespace UnifiedPhotoBooth
                         }
                         Dispatcher.BeginInvoke(new Action(() =>
                         {
-                            imgPreview.Source = bmp;
-                        }));
+                            if (!token.IsCancellationRequested && IsLoaded) imgPreview.Source = bmp;
+                        }), DispatcherPriority.Background);
 
                         if (processed != frame) processed.Dispose();
                     }
@@ -271,6 +321,7 @@ namespace UnifiedPhotoBooth
                 {
                     System.Diagnostics.Debug.WriteLine($"Ошибка в CaptureLoop: {ex.Message}");
                 }
+                if (token.WaitHandle.WaitOne(frameInterval)) break;
             }
         }
         
@@ -405,6 +456,14 @@ namespace UnifiedPhotoBooth
         
         private void BtnStartRecording_Click(object sender, RoutedEventArgs e)
         {
+            if (_session.IsActive || _isRecording || _isProcessing) return;
+            if (_capture == null || !_capture.IsOpened())
+            {
+                ShowError("Камера недоступна. Проверьте подключение и настройки.");
+                return;
+            }
+            _session.Start();
+            _lastUniversalFolderId = null;
             // Убираем проверку на выбор события
             // Скрываем плеер, если он был показан
             mediaPlayer.Stop();
@@ -419,7 +478,7 @@ namespace UnifiedPhotoBooth
             
             // Обновляем интерфейс
             btnStartRecording.Visibility = Visibility.Collapsed;
-            btnReset.Visibility = Visibility.Collapsed;
+            btnReset.Visibility = Visibility.Visible;
             btnShare.Visibility = Visibility.Collapsed;
             btnPlayPause.Visibility = Visibility.Collapsed;
             
@@ -431,6 +490,7 @@ namespace UnifiedPhotoBooth
         
         private void StartRecording()
         {
+            if (!_session.IsActive || !IsLoaded || _capture == null) return;
             try
             {
                 // Создаем директории для записи
@@ -519,10 +579,7 @@ namespace UnifiedPhotoBooth
                             _videoWriter = null;
                             
                             // Изменяем расширение файла в зависимости от кодека
-                            if (codec.Extension != ".mp4")
-                            {
-                                finalVideoPath = videoPath.Replace(".mp4", codec.Extension);
-                            }
+                            finalVideoPath = Path.ChangeExtension(videoPath, codec.Extension);
                             
                             _videoWriter = new VideoWriter(finalVideoPath, codec.FourCC, fps, new OpenCvSharp.Size(frameWidth, frameHeight));
                             
@@ -560,7 +617,7 @@ namespace UnifiedPhotoBooth
                     
                     // Запускаем высокоточный таймер для записи кадров
                     int frameIntervalMs = (int)(1000.0 / fps);
-                    _recordingFrameTimer = new System.Threading.Timer(RecordingFrameTimer_Tick, null, 0, frameIntervalMs);
+                    _recordingFrameTimer = new System.Threading.Timer(RecordingFrameTimer_Tick, _session.Token, 0, Math.Max(1, frameIntervalMs));
                     
                     // Запускаем запись аудио
                     StartAudioRecording();
@@ -629,6 +686,10 @@ namespace UnifiedPhotoBooth
             
             try
             {
+                _isProcessing = true;
+                btnReset.IsEnabled = false;
+                btnStopRecording.Visibility = Visibility.Collapsed;
+                var sessionToken = _session.Token;
                 // Останавливаем таймер записи
                 _recordingTimer.Stop();
                 
@@ -642,14 +703,16 @@ namespace UnifiedPhotoBooth
                 // Освобождаем последний кадр
                 lock (_frameLock)
                 {
+                    _isRecording = false;
+                    _videoWriter?.Release();
+                    _videoWriter?.Dispose();
+                    _videoWriter = null;
                     _lastFrame?.Dispose();
                     _lastFrame = null;
                 }
                 
                 // Сбрасываем флаг записи и счетчики
                 _isRecording = false;
-                _framesRecorded = 0;
-                _targetFps = 0;
                 
 
                 
@@ -684,13 +747,16 @@ namespace UnifiedPhotoBooth
                 // Показываем статус
                 ShowStatus("Подготовка видео", "Объединение видео и аудио...");
                 
-                // Запускаем обработку видео (слияние с аудио и приведение к MP4) в отдельном потоке
+                string sourceVideoPath = _recordingFilePath;
+                string sourceAudioPath = _audioFilePath;
+                // Keep paths local: navigation or a new session can replace the page fields.
                 Task.Run(() =>
                 {
                     try
                     {
-                        bool audioExists = !string.IsNullOrEmpty(_audioFilePath) && File.Exists(_audioFilePath) && new FileInfo(_audioFilePath).Length > 0;
-                        string sourceVideoPath = _recordingFilePath;
+                        sessionToken.ThrowIfCancellationRequested();
+                        string completedVideoPath = sourceVideoPath;
+                        bool audioExists = !string.IsNullOrEmpty(sourceAudioPath) && File.Exists(sourceAudioPath) && new FileInfo(sourceAudioPath).Length > 0;
                         string ext = Path.GetExtension(sourceVideoPath)?.ToLowerInvariant();
 
                         if (audioExists)
@@ -700,19 +766,23 @@ namespace UnifiedPhotoBooth
                             string mergedPath = Path.Combine(dir ?? string.Empty, $"{nameNoExt}_with_audio.mp4");
 
                             // Сливаем видео и аудио с использованием FFmpeg
-                            MergeVideoAndAudio(sourceVideoPath, _audioFilePath, mergedPath);
+                            MergeVideoAndAudio(sourceVideoPath, sourceAudioPath, mergedPath);
 
                             if (File.Exists(mergedPath) && new FileInfo(mergedPath).Length > 0)
                             {
                                 try { File.Delete(sourceVideoPath); } catch { }
-                                try { if (!string.IsNullOrEmpty(_audioFilePath)) File.Delete(_audioFilePath); } catch { }
-                                _recordingFilePath = mergedPath; // Используем файл со звуком далее (воспроизведение/поделиться)
+                                try { File.Delete(sourceAudioPath); } catch { }
+                                completedVideoPath = mergedPath;
                             }
                         }
 
                         // Сохраняем видео локально и загружаем на Google Drive
                         Dispatcher.Invoke(() =>
                         {
+                            if (sessionToken.IsCancellationRequested || !IsLoaded) return;
+                            _recordingFilePath = completedVideoPath;
+                            _isProcessing = false;
+                            btnReset.IsEnabled = true;
                             SaveVideoLocally();
                             UploadVideoToGoogleDriveAsync();
                             FinalizeVideoProcessing();
@@ -722,6 +792,7 @@ namespace UnifiedPhotoBooth
                     {
                         Dispatcher.Invoke(() =>
                         {
+                            if (sessionToken.IsCancellationRequested || !IsLoaded) return;
                             ShowError($"Ошибка при обработке видео: {ex.Message}");
                             CleanupRecording();
                             btnStartRecording.Visibility = Visibility.Visible;
@@ -920,13 +991,14 @@ namespace UnifiedPhotoBooth
                 }
                 
                 // Генерируем уникальное имя файла
-                string fileName = $"VideoBooth_{DateTime.Now:yyyyMMdd_HHmmss}.mp4";
+                string fileName = $"VideoBooth_{DateTime.Now:yyyyMMdd_HHmmss_fff}_{Guid.NewGuid():N}{Path.GetExtension(_recordingFilePath)}";
                 string localVideoPath = Path.Combine(videosDir, fileName);
                 
                 // Копируем видео в локальную папку
                 if (File.Exists(_recordingFilePath))
                 {
                     File.Copy(_recordingFilePath, localVideoPath, true);
+                    _recordingFilePath = localVideoPath;
                     System.Diagnostics.Debug.WriteLine($"Видео сохранено локально: {localVideoPath}");
                 }
             }
@@ -938,22 +1010,24 @@ namespace UnifiedPhotoBooth
         
         private async void UploadVideoToGoogleDriveAsync()
         {
+            string recordingPath = _recordingFilePath;
             // Запускаем загрузку в отдельном потоке, чтобы не блокировать UI
             await Task.Run(async () =>
             {
                 try
                 {
-                    if (_driveService != null && _driveService.IsOnline && File.Exists(_recordingFilePath))
+                    if (_driveService != null && _driveService.IsOnline && File.Exists(recordingPath))
                     {
                         // Загружаем на Google Drive
                         string folderName = $"VideoBooth_{DateTime.Now:yyyyMMdd_HHmmss}";
-                        var result = await _driveService.UploadVideoAsync(_recordingFilePath, folderName, _eventFolderId);
+                        var result = await _driveService.UploadVideoAsync(recordingPath, folderName, _eventFolderId);
+                        using var qrCode = result.QrCode;
                         
                         // Сохраняем QR-код локально рядом с видео
                         if (result.QrCode != null)
                         {
                             string videosDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "VideoBooth");
-                            string qrPath = Path.Combine(videosDir, $"VideoBooth_{DateTime.Now:yyyyMMdd_HHmmss}_qr.png");
+                            string qrPath = Path.ChangeExtension(recordingPath, null) + "_qr.png";
                             result.QrCode.Save(qrPath, System.Drawing.Imaging.ImageFormat.Png);
                         }
                         
@@ -969,8 +1043,9 @@ namespace UnifiedPhotoBooth
         }
         
         // Метод для финализации обработки видео и обновления UI
-        private void FinalizeVideoProcessing()
+        private async void FinalizeVideoProcessing()
         {
+            var sessionToken = _session.Token;
             // Останавливаем анимацию индикатора записи
             recordingIndicator.Visibility = System.Windows.Visibility.Collapsed;
             
@@ -1041,15 +1116,12 @@ namespace UnifiedPhotoBooth
                     mediaPlayer.Visibility = System.Windows.Visibility.Visible;
                     
                     // Создаем небольшую задержку перед загрузкой видео
-                    System.Threading.Tasks.Task.Delay(800).ContinueWith(_ => 
-                    {
-                        Dispatcher.Invoke(() => 
-                        {
+                    await Task.Delay(800);
+                    if (sessionToken.IsCancellationRequested || !IsLoaded) return;
                             try
                             {
                                 // Устанавливаем источник и сразу запускаем воспроизведение
                                 mediaPlayer.Source = videoUri;
-                                System.Threading.Thread.Sleep(200); // Небольшая задержка для загрузки
                                 mediaPlayer.Play();
                                 _isPlaying = true;
                                 btnPlayPause.Content = "⏸";
@@ -1061,8 +1133,6 @@ namespace UnifiedPhotoBooth
                                 // При ошибке пытаемся конвертировать видео
                                 ConvertToCompatibleFormat(_recordingFilePath);
                             }
-                        });
-                    });
                 }
                 catch (Exception ex)
                 {
@@ -1080,107 +1150,49 @@ namespace UnifiedPhotoBooth
         }
         
         // Метод для конвертации видео в более совместимый формат
-        private void ConvertToCompatibleFormat(string videoPath)
+        private bool _convertingVideo;
+        private async void ConvertToCompatibleFormat(string videoPath)
         {
-            if (string.IsNullOrEmpty(videoPath) || !System.IO.File.Exists(videoPath))
-            {
-                ShowError("Видеофайл не найден.");
-                return;
-            }
-            
+            if (_convertingVideo || !_session.IsActive) return;
+            var token = _session.Token;
+            _convertingVideo = true;
             try
             {
-                // Создаем временный файл для конвертированного видео
-                string outputPath = System.IO.Path.Combine(
-                    System.IO.Path.GetTempPath(),
-                    $"UnifiedPhotoBooth_compatible_{System.IO.Path.GetFileNameWithoutExtension(videoPath)}.mp4");
-                
-                // Путь к FFmpeg
-                string ffmpegPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ffmpeg.exe");
-                
-                if (!System.IO.File.Exists(ffmpegPath))
+                string ffmpegPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ffmpeg.exe");
+                if (!File.Exists(ffmpegPath)) throw new FileNotFoundException("FFmpeg не найден.");
+                string outputPath = Path.Combine(Path.GetTempPath(), $"UnifiedPhotoBooth_{Guid.NewGuid():N}.mp4");
+                await Task.Run(() =>
                 {
-                    ShowError("FFmpeg не найден. Невозможно конвертировать видео.");
-                    return;
-                }
-                
-                // Параметры для конвертации в совместимый формат
-                // Используем параметры кодирования, которые точно поддерживаются MediaElement
-                string arguments = $"-i \"{videoPath}\" -c:v libx264 -preset ultrafast " +
-                                  $"-profile:v baseline -level 3.0 -pix_fmt yuv420p " +
-                                  $"-c:a aac -strict experimental -b:a 128k " +
-                                  $"-f mp4 \"{outputPath}\"";
-                
-                System.Diagnostics.ProcessStartInfo startInfo = new System.Diagnostics.ProcessStartInfo
-                {
-                    FileName = ffmpegPath,
-                    Arguments = arguments,
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    RedirectStandardError = true
-                };
-                
-                using (System.Diagnostics.Process process = System.Diagnostics.Process.Start(startInfo))
-                {
-                    string error = process.StandardError.ReadToEnd();
-                    System.Diagnostics.Debug.WriteLine($"FFmpeg output: {error}");
-                    
-                    if (process.WaitForExit(60000)) // Ждем максимум 1 минуту
+                    using var process = Process.Start(new ProcessStartInfo
                     {
-                        if (process.ExitCode == 0 && System.IO.File.Exists(outputPath))
-                        {
-                            System.Diagnostics.Debug.WriteLine($"Видео успешно конвертировано: {outputPath}");
-                            
-                            // Воспроизводим конвертированное видео
-                            Dispatcher.Invoke(() =>
-                            {
-                                ShowStatus("Загрузка видео", "Воспроизведение конвертированного видео...");
-                                
-                                try
-                                {
-                                    // Очищаем текущий источник и закрываем
-                                    mediaPlayer.Close();
-                                    mediaPlayer.Source = null;
-                                    
-                                    // Загружаем новый файл
-                                    mediaPlayer.Source = new System.Uri(outputPath);
-                                    mediaPlayer.Play();
-                                    _isPlaying = true;
-                                    btnPlayPause.Content = "⏸";
-                                    mediaPlayer.Visibility = System.Windows.Visibility.Visible;
-                                    
-                                    ShowStatus("Видео готово", "Воспроизведение...");
-                                }
-                                catch (Exception ex)
-                                {
-                                    ShowError($"Ошибка при воспроизведении конвертированного видео: {ex.Message}");
-                                }
-                            });
-                        }
-                        else
-                        {
-                            ShowError($"Не удалось конвертировать видео. Код выхода: {process.ExitCode}");
-                        }
-                    }
-                    else
-                    {
-                        ShowError("Превышено время ожидания при конвертации видео.");
-                    }
-                }
+                        FileName = ffmpegPath,
+                        Arguments = $"-y -i \"{videoPath}\" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac \"{outputPath}\"",
+                        CreateNoWindow = true, UseShellExecute = false, RedirectStandardError = true
+                    });
+                    string error = ExternalProcess.Wait(process, 60000);
+                    if (process.ExitCode != 0 || !File.Exists(outputPath) || new FileInfo(outputPath).Length == 0)
+                        throw new IOException($"Не удалось конвертировать видео: {error}");
+                });
+                if (token.IsCancellationRequested || !IsLoaded) return;
+                mediaPlayer.Close();
+                mediaPlayer.Source = new Uri(outputPath);
+                mediaPlayer.Play();
+                _isPlaying = true;
+                btnPlayPause.Content = "⏸";
+                mediaPlayer.Visibility = Visibility.Visible;
+                ShowStatus("Видео готово", "Воспроизведение...");
             }
             catch (Exception ex)
             {
-                ShowError($"Ошибка при конвертации видео: {ex.Message}");
+                if (!token.IsCancellationRequested && IsLoaded) ShowError($"Ошибка конвертации: {ex.Message}");
             }
+            finally { _convertingVideo = false; }
         }
         
         private void MergeVideoAndAudio(string videoPath, string audioPath, string outputPath)
         {
             try
             {
-                Dispatcher.Invoke(() => {
-                    ShowStatus("Запуск FFmpeg", "Подготовка к объединению видео и аудио...");
-                });
                 
                 // Путь к FFmpeg
                 string ffmpegPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ffmpeg.exe");
@@ -1214,9 +1226,6 @@ namespace UnifiedPhotoBooth
                     throw new FileNotFoundException($"Аудио файл не найден: {audioPath}");
                 }
                 
-                Dispatcher.Invoke(() => {
-                    ShowStatus("Обработка видео", "Объединение видео и аудио. Это может занять несколько минут...");
-                });
                 
                 // Выбираем стратегию: если исходник MP4 — пробуем копировать видео-поток; иначе перекодируем видео
                 bool isMp4Source = string.Equals(Path.GetExtension(videoPath), ".mp4", StringComparison.OrdinalIgnoreCase);
@@ -1235,13 +1244,8 @@ namespace UnifiedPhotoBooth
                 
                 using (Process process = Process.Start(startInfo))
                 {
-                    string err = process.StandardError.ReadToEnd();
+                    string err = ExternalProcess.Wait(process, 180000);
                     System.Diagnostics.Debug.WriteLine($"FFmpeg mux log: {err}");
-                    if (!process.WaitForExit(180000))
-                    {
-                        try { process.Kill(); } catch { }
-                        throw new TimeoutException("FFmpeg превысил время ожидания при объединении аудио и видео");
-                    }
                     if (process.ExitCode != 0 || !File.Exists(outputPath) || new FileInfo(outputPath).Length == 0)
                     {
                         // Пытаемся форсировать перекодирование как резервный вариант
@@ -1255,9 +1259,9 @@ namespace UnifiedPhotoBooth
                         };
                         using (var p2 = Process.Start(fallbackInfo))
                         {
-                            string err2 = p2.StandardError.ReadToEnd();
+                            string err2 = ExternalProcess.Wait(p2, 180000);
                             System.Diagnostics.Debug.WriteLine($"FFmpeg fallback mux log: {err2}");
-                            if (!p2.WaitForExit(180000) || p2.ExitCode != 0)
+                            if (p2.ExitCode != 0 || !File.Exists(outputPath) || new FileInfo(outputPath).Length == 0)
                             {
                                 throw new Exception("Не удалось объединить видео и аудио с помощью FFmpeg");
                             }
@@ -1270,9 +1274,6 @@ namespace UnifiedPhotoBooth
                     throw new FileNotFoundException("Выходной файл не был создан FFmpeg");
                 }
                 
-                Dispatcher.Invoke(() => {
-                    ShowStatus("Завершение", "Видео со звуком готово!");
-                });
             }
             catch (Exception ex)
             {
@@ -1329,7 +1330,8 @@ namespace UnifiedPhotoBooth
                 using (System.Diagnostics.Process process = System.Diagnostics.Process.Start(startInfo))
                 {
                     // Ждем завершения процесса с таймаутом 3 минуты
-                    if (!process.WaitForExit(180000))
+                    string processError = ExternalProcess.Wait(process, 180000);
+                    if (!process.HasExited)
                     {
                         process.Kill();
                         throw new System.TimeoutException("Процесс FFmpeg превысил время ожидания");
@@ -1349,7 +1351,7 @@ namespace UnifiedPhotoBooth
                         }
                         
                         // Читаем ошибку
-                        string error = process.StandardError.ReadToEnd();
+                        string error = processError;
                         throw new System.Exception($"FFmpeg завершился с ошибкой (код: {process.ExitCode}): {error}");
                     }
                 }
@@ -1368,6 +1370,12 @@ namespace UnifiedPhotoBooth
         
         private void BtnReset_Click(object sender, RoutedEventArgs e)
         {
+            if (_isProcessing) return;
+            CancelCountdown();
+            CleanupRecording();
+            _isPlaying = false;
+            _showingPreview = true;
+            _lastUniversalFolderId = null;
             try
             {
                 // Останавливаем проигрывание
@@ -1394,18 +1402,7 @@ namespace UnifiedPhotoBooth
                 btnPlayPause.Visibility = Visibility.Collapsed;
                 btnTogglePreview.Visibility = Visibility.Collapsed;
                 
-                // Удаляем временные файлы
-                try
-                {
-                    if (!string.IsNullOrEmpty(_recordingFilePath) && System.IO.File.Exists(_recordingFilePath))
-                        System.IO.File.Delete(_recordingFilePath);
-                    
-                    _recordingFilePath = null;
-                }
-                catch
-                {
-                    // Игнорируем ошибки при удалении файлов
-                }
+                _recordingFilePath = null;
                 
                 ShowStatus("Готов к записи", "Нажмите 'Начать запись', чтобы записать видео");
             }
@@ -1648,6 +1645,7 @@ namespace UnifiedPhotoBooth
         
         private void CountdownTimer_Tick(object sender, EventArgs e)
         {
+            if (!_session.IsActive || !_countdownTimer.IsEnabled) return;
             _countdownValue--;
             
             if (_countdownValue > 0)
@@ -1660,7 +1658,9 @@ namespace UnifiedPhotoBooth
                 txtCountdown.Visibility = Visibility.Collapsed;
                 
                 // Начинаем запись после обратного отсчета
-                _onCountdownComplete?.Invoke();
+                var onComplete = _onCountdownComplete;
+                _onCountdownComplete = null;
+                onComplete?.Invoke();
             }
         }
         
@@ -1709,6 +1709,9 @@ namespace UnifiedPhotoBooth
         
         private void CleanupRecording()
         {
+            CancelCountdown();
+            _isProcessing = false;
+            btnReset.IsEnabled = true;
             _isRecording = false;
             _framesRecorded = 0;
             _targetFps = 0;
@@ -1723,6 +1726,9 @@ namespace UnifiedPhotoBooth
             // Освобождаем последний кадр
             lock (_frameLock)
             {
+                _videoWriter?.Release();
+                _videoWriter?.Dispose();
+                _videoWriter = null;
                 _lastFrame?.Dispose();
                 _lastFrame = null;
             }
@@ -1804,4 +1810,4 @@ namespace UnifiedPhotoBooth
             }
         }
     }
-} 
+}

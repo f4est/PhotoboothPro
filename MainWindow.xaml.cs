@@ -27,6 +27,9 @@ namespace UnifiedPhotoBooth
         private double _windowNormalHeight;
         private double _windowNormalLeft;
         private double _windowNormalTop;
+        private bool _changingPage;
+        private bool _closing;
+        private bool _refreshingEvents;
         
         public MainWindow()
         {
@@ -45,7 +48,40 @@ namespace UnifiedPhotoBooth
             MainFrame.Navigated += MainFrame_Navigated;
             
             // По умолчанию открываем режим фотобудки
-            MainFrame.Navigate(new PhotoBoothPage(_driveService));
+            NavigateTo(() => new PhotoBoothPage(_driveService));
+            Closing += async (s, e) =>
+            {
+                if (_closing) return;
+                e.Cancel = true;
+                _closing = true;
+                IsEnabled = false;
+                await System.Windows.Threading.Dispatcher.Yield();
+                await SuspendCurrentCameraAsync();
+                if (WindowStyle == WindowStyle.None) ExitFullscreenMode();
+                Close();
+            };
+        }
+
+        private async Task SuspendCurrentCameraAsync()
+        {
+            if (MainFrame.Content is PhotoBoothPage photo) photo.SuspendCamera();
+            if (MainFrame.Content is VideoBoothPage video) await video.SuspendCameraAsync();
+        }
+
+        private async void NavigateTo(Func<Page> createPage)
+        {
+            if (_changingPage || _closing) return;
+            _changingPage = true;
+            try
+            {
+                await SuspendCurrentCameraAsync();
+                if (!_closing) MainFrame.Navigate(createPage());
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Не удалось открыть страницу: {ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally { _changingPage = false; }
         }
         
         private async Task RefreshEventsAsync()
@@ -56,6 +92,8 @@ namespace UnifiedPhotoBooth
                 var events = await Task.Run(() => _driveService.ListEvents());
 
                 // Обновляем UI
+                var selectedEvent = cbEvents.SelectedItem?.ToString();
+                _refreshingEvents = true;
                 cbEvents.Items.Clear();
                 _eventFolders.Clear();
                 if (events.Count > 0)
@@ -66,23 +104,27 @@ namespace UnifiedPhotoBooth
                         cbEvents.Items.Add(eventItem.Key);
                         _eventFolders[eventItem.Key] = eventItem.Value;
                     }
-                    cbEvents.SelectedIndex = 0;
+                    cbEvents.SelectedItem = selectedEvent != null && events.ContainsKey(selectedEvent) ? selectedEvent : "Выберите событие";
                 }
                 else
                 {
                     cbEvents.Items.Add("Нет доступных событий");
                     cbEvents.SelectedIndex = 0;
                 }
+                _refreshingEvents = false;
+                if (selectedEvent != null && selectedEvent != cbEvents.SelectedItem?.ToString())
+                    cbEvents_SelectionChanged(null, null);
             }
             catch (Exception ex)
             {
+                _refreshingEvents = false;
                 MessageBox.Show($"Ошибка при загрузке списка событий: {ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
         
         private void cbEvents_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (cbEvents.SelectedIndex <= 0 || MainFrame.Content == null)
+            if (_refreshingEvents || cbEvents.SelectedIndex < 0 || MainFrame.Content == null)
                 return;
 
             var selectedEvent = cbEvents.SelectedItem.ToString();
@@ -91,21 +133,19 @@ namespace UnifiedPhotoBooth
             // Применяем выбранное событие к текущей странице
             if (MainFrame.Content is PhotoBoothPage photoPage)
             {
-                MainFrame.Navigate(new PhotoBoothPage(_driveService, eventFolderId));
+                NavigateTo(() => new PhotoBoothPage(_driveService, eventFolderId));
             }
             else if (MainFrame.Content is VideoBoothPage videoPage)
             {
-                MainFrame.Navigate(new VideoBoothPage(_driveService, eventFolderId));
+                NavigateTo(() => new VideoBoothPage(_driveService, eventFolderId));
             }
         }
         
         private void MainFrame_Navigated(object sender, NavigationEventArgs e)
         {
-            // Обновляем галерею при возврате на главную страницу
-            if (e.Content is GalleryPage galleryPage)
-            {
-                galleryPage.RefreshGallery();
-            }
+            // Capture pages own native resources and must not be retained in the journal.
+            if (e.Content is PhotoBoothPage || e.Content is VideoBoothPage)
+                while (MainFrame.CanGoBack) MainFrame.RemoveBackEntry();
         }
         
         private void BtnPhotoMode_Click(object sender, RoutedEventArgs e)
@@ -118,7 +158,7 @@ namespace UnifiedPhotoBooth
                 eventFolderId = _eventFolders[selectedEvent];
             }
             
-            MainFrame.Navigate(new PhotoBoothPage(_driveService, eventFolderId));
+            NavigateTo(() => new PhotoBoothPage(_driveService, eventFolderId));
         }
         
         private void BtnVideoMode_Click(object sender, RoutedEventArgs e)
@@ -131,7 +171,7 @@ namespace UnifiedPhotoBooth
                 eventFolderId = _eventFolders[selectedEvent];
             }
             
-            MainFrame.Navigate(new VideoBoothPage(_driveService, eventFolderId));
+            NavigateTo(() => new VideoBoothPage(_driveService, eventFolderId));
         }
         
         private async void BtnNewEvent_Click(object sender, RoutedEventArgs e)
@@ -168,12 +208,25 @@ namespace UnifiedPhotoBooth
             }
         }
         
-        private void BtnSettings_Click(object sender, RoutedEventArgs e)
+        private async void BtnSettings_Click(object sender, RoutedEventArgs e)
         {
-            var settingsWindow = new SettingsWindow();
-            settingsWindow.WindowState = WindowState.Maximized;
-            settingsWindow.ResizeMode = ResizeMode.CanResize;
-            settingsWindow.Show();
+            if (_changingPage || _closing) return;
+            _changingPage = true;
+            try
+            {
+                await SuspendCurrentCameraAsync();
+                var settingsWindow = new SettingsWindow { Owner = this, WindowState = WindowState.Maximized, ResizeMode = ResizeMode.CanResize };
+                settingsWindow.ShowDialog();
+            }
+            finally
+            {
+                _changingPage = false;
+                if (!_closing)
+                {
+                    if (MainFrame.Content is PhotoBoothPage photo) photo.ResumeCamera();
+                    if (MainFrame.Content is VideoBoothPage video) video.ResumeCamera();
+                }
+            }
         }
         
         private void BtnGallery_Click(object sender, RoutedEventArgs e)
@@ -191,7 +244,7 @@ namespace UnifiedPhotoBooth
                     }
                 }
                 
-                MainFrame.Navigate(new GalleryPage(eventFolderId));
+                NavigateTo(() => new GalleryPage(eventFolderId));
             }
             catch (Exception ex)
             {
@@ -370,4 +423,4 @@ namespace UnifiedPhotoBooth
             Close();
         }
     }
-} 
+}

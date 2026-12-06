@@ -12,3 +12,5 @@
 /photos/*.jpg
 /recordings/*.mp4
 /publish_full/
+**/bin/
+**/obj/

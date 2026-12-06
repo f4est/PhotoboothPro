@@ -1,0 +1,228 @@
+using System.Collections;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Threading;
+using OpenCvSharp;
+using UnifiedPhotoBooth;
+
+internal static class Program
+{
+    private static readonly BindingFlags PrivateInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+    private static readonly string TempDir = Path.Combine(Path.GetTempPath(), "PhotoboothRegression_" + Guid.NewGuid().ToString("N"));
+    private static int _passed;
+
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        Directory.CreateDirectory(TempDir);
+        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+        try
+        {
+            if (args.Contains("--cameras"))
+            {
+                foreach (int index in new[] { 0, 1, 0 })
+                {
+                    using var camera = new VideoCapture(index, VideoCaptureAPIs.DSHOW);
+                    Assert(camera.IsOpened(), $"Camera {index} could not be opened");
+                    using var image = new Mat();
+                    Assert(camera.Read(image) && !image.Empty(), $"Camera {index} did not supply a frame");
+                    Console.WriteLine($"PASS Camera {index}: {image.Width}x{image.Height}, {image.Channels()} channels");
+                }
+                return 0;
+            }
+            string fixture = CreateVideo();
+            Test("Reset during photo countdown", () =>
+            {
+                var page = PhotoPage(fixture);
+                Call(page, "BtnStart_Click", null, null);
+                Call(page, "BtnReset_Click", null, null);
+                Call(page, "CountdownTimer_Tick", null, EventArgs.Empty);
+                Pump(1100);
+                Assert(Photos(page).Count == 0, "Reset allowed a photo to be captured");
+                Assert(!Field<DispatcherTimer>(page, "_countdownTimer").IsEnabled, "Countdown still active");
+                Assert(Field<TextBlock>(page, "txtCountdown").Visibility == Visibility.Collapsed, "Countdown visible after reset");
+                page.SuspendCamera();
+            });
+            Test("Reset between photos cancels deferred capture", () =>
+            {
+                var page = PhotoPage(fixture);
+                Call(page, "BtnStart_Click", null, null);
+                Call(page, "CountdownTimer_Tick", null, EventArgs.Empty);
+                Assert(Photos(page).Count == 1, "Fixture did not capture the first photo");
+                Call(page, "BtnReset_Click", null, null);
+                Pump(1200);
+                Assert(Photos(page).Count == 0, "Cancelled session changed photos");
+                Assert(!Field<DispatcherTimer>(page, "_countdownTimer").IsEnabled, "Old delay restarted countdown");
+                page.SuspendCamera();
+            });
+            Test("Old session cannot restart after a new start", () =>
+            {
+                var page = PhotoPage(fixture);
+                Call(page, "BtnStart_Click", null, null);
+                Call(page, "CountdownTimer_Tick", null, EventArgs.Empty);
+                Call(page, "BtnReset_Click", null, null);
+                SettingsWindow.AppSettings.PhotoCountdownTime = 10;
+                Call(page, "BtnStart_Click", null, null);
+                Pump(1200);
+                Assert(Photos(page).Count == 0, "Old session captured into the new session");
+                Assert(Field<TextBlock>(page, "txtCountdown").Text == "9", "Old continuation replaced the new countdown");
+                page.SuspendCamera();
+            });
+            Test("Unload cancels pending collage processing", () =>
+            {
+                var page = PhotoPage(fixture);
+                SettingsWindow.AppSettings.PhotoCount = 1;
+                Call(page, "BtnStart_Click", null, null);
+                Call(page, "CountdownTimer_Tick", null, EventArgs.Empty);
+                Call(page, "PhotoBoothPage_Unloaded", null, null);
+                Pump(1200);
+                Assert(Field<string>(page, "_finalImagePath") == null, "Unloaded page saved a collage");
+                Assert(Field<VideoCapture>(page, "_capture") == null, "Camera was not released");
+            });
+            Test("Successful photo session saves a valid collage", () =>
+            {
+                var page = PhotoPage(fixture);
+                SettingsWindow.AppSettings.PhotoCount = 1;
+                Call(page, "BtnStart_Click", null, null);
+                Call(page, "CountdownTimer_Tick", null, EventArgs.Empty);
+                Pump(1200);
+                string saved = Field<string>(page, "_finalImagePath");
+                try
+                {
+                    Assert(File.Exists(saved), "Collage was not saved");
+                    using var image = Cv2.ImRead(saved);
+                    Assert(image.Width == 1200 && image.Height == 1800, "Invalid collage dimensions");
+                    page.SuspendCamera();
+                    Assert(Field<string>(page, "_finalImagePath") == saved, "Opening settings discarded the completed collage");
+                    Call(page, "BtnReset_Click", null, null);
+                    Assert(File.Exists(saved), "Reset deleted the finished photo");
+                    Assert(Field<string>(page, "_finalImagePath") == null, "Reset retained the previous photo path");
+                }
+                finally { if (saved != null) File.Delete(saved); page.SuspendCamera(); }
+            });
+            Test("Video reset cancels countdown and preserves completed recording", () =>
+            {
+                var page = new VideoBoothPage(OfflineDrive());
+                string recording = Path.Combine(TempDir, "keep.avi");
+                File.Copy(fixture, recording);
+                Set(page, "_recordingFilePath", recording);
+                bool started = false;
+                Call(Field<object>(page, "_session"), "Start");
+                Call(page, "StartCountdown", 1, (Action)(() => started = true));
+                Call(page, "BtnReset_Click", null, null);
+                Call(page, "CountdownTimer_Tick", null, EventArgs.Empty);
+                Pump(1100);
+                Assert(!started, "Cancelled video countdown started recording");
+                Assert(File.Exists(recording), "Reset deleted a recording");
+            });
+            Test("All supported collage layouts produce valid images", () =>
+            {
+                for (int count = 1; count <= 4; count++)
+                {
+                    var page = PhotoPage(fixture);
+                    for (int i = 0; i < count; i++) Photos(page).Add(new Mat(120, 160, MatType.CV_8UC3, new Scalar(30, 90, 150)));
+                    using var collage = (Mat)Call(page, "CreateCollage");
+                    Assert(collage.Width == 1200 && collage.Height == 1800, $"Invalid layout for {count} photos");
+                    page.SuspendCamera();
+                }
+            });
+            Test("Photo processing modes preserve expected geometry", () =>
+            {
+                using var source = new Mat(100, 200, MatType.CV_8UC3, Scalar.White);
+                var processor = typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.PhotoImageProcessor");
+                using var fit = (Mat)processor.GetMethod("Resize").Invoke(null, new object[] { source, 100, 100, ImageProcessingMode.Scale });
+                using var crop = (Mat)processor.GetMethod("Resize").Invoke(null, new object[] { source, 100, 100, ImageProcessingMode.Crop });
+                Assert(fit.At<Vec3b>(0, 50).Item0 == 0 && fit.At<Vec3b>(50, 50).Item0 == 255, "Scale did not letterbox");
+                Assert(crop.At<Vec3b>(0, 50).Item0 == 255, "Crop added unexpected borders");
+                Assert(!source.IsDisposed && source.Width == 200, "Processor damaged source ownership");
+            });
+            Test("Video capture supplies frames and timer writes the expected frame count", () =>
+            {
+                var page = new VideoBoothPage(OfflineDrive());
+                SettingsWindow.AppSettings = new AppSettings();
+                using var camera = new VideoCapture(fixture);
+                using var cancellation = new System.Threading.CancellationTokenSource();
+                var capture = Task.Run(() => Call(page, "CaptureLoop", camera, cancellation.Token));
+                System.Threading.Thread.Sleep(250);
+                cancellation.Cancel();
+                Assert(capture.Wait(3000), "Capture loop did not stop");
+                Assert(Field<Mat>(page, "_lastFrame") != null, "Capture did not supply a recording frame");
+                string recording = Path.Combine(TempDir, "timed.avi");
+                Set(page, "_videoWriter", new VideoWriter(recording, VideoWriter.FourCC('M', 'J', 'P', 'G'), 30, new OpenCvSharp.Size(160, 120)));
+                Set(page, "_isRecording", true);
+                for (int i = 0; i < 30; i++) Call(page, "RecordingFrameTimer_Tick", new object[] { null });
+                Call(page, "CleanupRecording");
+                using var result = new VideoCapture(recording);
+                Assert(result.Get(VideoCaptureProperties.FrameCount) == 30, "Recording contains missing or duplicate frames");
+            });
+            Test("Failed upload is reported instead of producing a success QR", () =>
+            {
+                bool rejected = false;
+                try { OfflineDrive().UploadPhotoAsync(fixture, "test", null).GetAwaiter().GetResult(); }
+                catch (InvalidOperationException) { rejected = true; }
+                Assert(rejected, "Offline upload was falsely reported as successful");
+            });
+            Test("Invalid saved device and capture settings are normalized", () =>
+            {
+                var settings = new AppSettings { CameraIndex = -1, PhotoCount = 100, VideoFps = double.NaN, TextElements = null };
+                typeof(SettingsManager).GetMethod("ValidateSettings", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { settings });
+                Assert(settings.CameraIndex == 0 && settings.PhotoCount == 4 && settings.VideoFps == 30 && settings.TextElements != null, "Invalid settings survived validation");
+            });
+            Test("External process timeout remains effective with redirected stderr", () =>
+            {
+                using var process = Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -Command Start-Sleep -Seconds 10")
+                {
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true
+                });
+                var helper = typeof(PhotoBoothPage).Assembly.GetType("UnifiedPhotoBooth.ExternalProcess");
+                var watch = Stopwatch.StartNew();
+                bool timedOut = false;
+                try { helper.GetMethod("Wait").Invoke(null, new object[] { process, 100 }); }
+                catch (TargetInvocationException ex) when (ex.InnerException is TimeoutException) { timedOut = true; }
+                Assert(timedOut && process.HasExited && watch.Elapsed.TotalSeconds < 5, "Timeout failed to terminate the process");
+            });
+            Console.WriteLine($"PASS: {_passed} regression checks");
+            return 0;
+        }
+        catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        finally { Directory.Delete(TempDir, true); app.Shutdown(); }
+    }
+
+    private static PhotoBoothPage PhotoPage(string fixture)
+    {
+        SettingsWindow.AppSettings = new AppSettings { PhotoCountdownTime = 1, PhotoCount = 2 };
+        var page = new PhotoBoothPage(OfflineDrive());
+        Set(page, "_capture", new VideoCapture(fixture));
+        Set(page, "_previewRunning", true);
+        return page;
+    }
+    private static GoogleDriveService OfflineDrive() => (GoogleDriveService)RuntimeHelpers.GetUninitializedObject(typeof(GoogleDriveService));
+    private static IList Photos(PhotoBoothPage page) => Field<IList>(page, "_capturedPhotos");
+    private static T Field<T>(object instance, string name) => (T)instance.GetType().GetField(name, PrivateInstance).GetValue(instance);
+    private static void Set(object instance, string name, object value) => instance.GetType().GetField(name, PrivateInstance).SetValue(instance, value);
+    private static object Call(object instance, string name, params object[] args) => instance.GetType().GetMethod(name, PrivateInstance | BindingFlags.Public).Invoke(instance, args);
+    private static void Assert(bool condition, string message) { if (!condition) throw new Exception(message); }
+    private static void Test(string name, Action action) { action(); _passed++; Console.WriteLine("PASS " + name); }
+    private static void Pump(int milliseconds)
+    {
+        var frame = new DispatcherFrame();
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(milliseconds) };
+        timer.Tick += (_, _) => { timer.Stop(); frame.Continue = false; };
+        timer.Start();
+        Dispatcher.PushFrame(frame);
+    }
+    private static string CreateVideo()
+    {
+        string path = Path.Combine(TempDir, "camera.avi");
+        using var writer = new VideoWriter(path, VideoWriter.FourCC('M', 'J', 'P', 'G'), 30, new OpenCvSharp.Size(160, 120));
+        Assert(writer.IsOpened(), "Cannot create synthetic camera fixture");
+        using var image = new Mat(120, 160, MatType.CV_8UC3, new Scalar(30, 90, 150));
+        for (int i = 0; i < 90; i++) writer.Write(image);
+        return path;
+    }
+}

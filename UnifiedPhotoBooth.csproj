@@ -40,6 +40,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Remove="tests\**\*.cs" />
+    <Page Remove="tests\**\*.xaml" />
+    <ApplicationDefinition Remove="tests\**\*.xaml" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Folder Include="photos\" />
     <Folder Include="recordings\" />
     <Folder Include="frames\" />
@@ -69,4 +75,4 @@
     <Copy SourceFiles="@(NativeLibs)" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" />
   </Target>
 
-</Project> 
+</Project>

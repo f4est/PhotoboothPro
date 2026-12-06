@@ -36,6 +36,7 @@ namespace UnifiedPhotoBooth
         private DispatcherTimer _countdownTimer;
         private int _countdownValue;
         private Action _onCountdownComplete;
+        private readonly CaptureSession _session = new CaptureSession();
         
         public PhotoBoothPage(GoogleDriveService driveService, string eventFolderId = null)
         {
@@ -93,6 +94,7 @@ namespace UnifiedPhotoBooth
         
         private void PhotoBoothPage_Unloaded(object sender, RoutedEventArgs e)
         {
+            CancelCapture();
             StopPreview();
             
             // Освобождаем ресурсы
@@ -108,12 +110,14 @@ namespace UnifiedPhotoBooth
         
         private void StartPreview()
         {
+            StopPreview();
             try
             {
                 // Инициализация камеры
-                _capture = new VideoCapture(SettingsWindow.AppSettings.CameraIndex);
+                _capture = new VideoCapture(SettingsWindow.AppSettings.CameraIndex, VideoCaptureAPIs.DSHOW);
                 if (!_capture.IsOpened())
                 {
+                    StopPreview();
                     ShowError("Не удалось открыть камеру. Проверьте настройки.");
                     return;
                 }
@@ -129,6 +133,7 @@ namespace UnifiedPhotoBooth
             }
             catch (Exception ex)
             {
+                StopPreview();
                 ShowError($"Ошибка при запуске предпросмотра: {ex.Message}");
             }
         }
@@ -147,93 +152,42 @@ namespace UnifiedPhotoBooth
             if (!_previewRunning || _capture == null || !_capture.IsOpened())
                 return;
             
-            using (var frame = new Mat())
+            try
             {
-                if (_capture.Read(frame))
+                using (var frame = new Mat())
                 {
-                    // Применяем поворот, если необходимо
-                    ApplyRotation(frame);
-                    
-                    // Применяем зеркальное отображение, если включено
-                    if (SettingsWindow.AppSettings.MirrorMode)
+                    if (_capture.Read(frame) && !frame.Empty())
                     {
-                        Cv2.Flip(frame, frame, FlipMode.Y);
-                    }
+                        // Применяем поворот, если необходимо
+                        ApplyRotation(frame);
                     
-                    // Обрабатываем фото в соответствии с настройками
-                    Mat processedFrame = AdjustAspectRatioByMode(frame, 1200.0 / 1800.0, SettingsWindow.AppSettings.PhotoProcessingMode);
+                        // Применяем зеркальное отображение, если включено
+                        if (SettingsWindow.AppSettings.MirrorMode)
+                        {
+                            Cv2.Flip(frame, frame, FlipMode.Y);
+                        }
                     
-                    // Отображаем кадр
-                    imgPreview.Source = BitmapSourceConverter.ToBitmapSource(processedFrame);
+                        // Обрабатываем фото в соответствии с настройками
+                        Mat processedFrame = PhotoImageProcessor.Resize(frame, 1800, 1200, SettingsWindow.AppSettings.PhotoProcessingMode);
                     
-                    // Освобождаем ресурсы
-                    if (processedFrame != frame)
-                    {
-                        processedFrame.Dispose();
+                        // Отображаем кадр
+                        imgPreview.Source = BitmapSourceConverter.ToBitmapSource(processedFrame);
+
+                        // Освобождаем ресурсы
+                        if (processedFrame != frame)
+                        {
+                            processedFrame.Dispose();
+                        }
                     }
                 }
             }
-        }
-        
-        private Mat AdjustAspectRatioByMode(Mat frame, double targetAspectRatio, ImageProcessingMode mode)
-        {
-            if (frame == null)
-                return null;
-
-            // Целевые размеры
-            int targetWidth = 1800;
-            int targetHeight = 1200;
-            double targetRatio = (double)targetWidth / targetHeight; // 1.5 для 6:4
-
-            // Получаем текущие размеры
-            int currentWidth = frame.Width;
-            int currentHeight = frame.Height;
-            double currentRatio = (double)currentWidth / currentHeight;
-
-            // Создаем новое изображение для результата
-            Mat result;
-
-            // Определяем, как нужно обрезать изображение
-            if (currentRatio > targetRatio) 
+            catch (Exception ex)
             {
-                // Изображение шире, чем нужно - обрезаем по бокам
-                int newWidth = (int)(currentHeight * targetRatio);
-                int x = (currentWidth - newWidth) / 2;
-                
-                // Вырезаем центральную часть с нужным соотношением сторон
-                var roi = new Rect(x, 0, newWidth, currentHeight);
-                var cropped = new Mat(frame, roi);
-                
-                // Изменяем размер до целевого
-                result = new Mat();
-                Cv2.Resize(cropped, result, new OpenCvSharp.Size(targetWidth, targetHeight));
-                
-                cropped.Dispose();
+                CancelCapture();
+                StopPreview();
+                btnStart.Visibility = Visibility.Visible;
+                ShowStatus("Камера недоступна", ex.Message);
             }
-            else if (currentRatio < targetRatio)
-            {
-                // Изображение выше, чем нужно - обрезаем сверху и снизу
-                int newHeight = (int)(currentWidth / targetRatio);
-                int y = (currentHeight - newHeight) / 2;
-                
-                // Вырезаем центральную часть с нужным соотношением сторон
-                var roi = new Rect(0, y, currentWidth, newHeight);
-                var cropped = new Mat(frame, roi);
-                
-                // Изменяем размер до целевого
-                result = new Mat();
-                Cv2.Resize(cropped, result, new OpenCvSharp.Size(targetWidth, targetHeight));
-                
-                cropped.Dispose();
-            }
-            else
-            {
-                // Соотношение сторон уже правильное, просто изменяем размер
-                result = new Mat();
-                Cv2.Resize(frame, result, new OpenCvSharp.Size(targetWidth, targetHeight));
-            }
-
-            return result;
         }
         
         private void ApplyRotation(Mat frame)
@@ -274,6 +228,15 @@ namespace UnifiedPhotoBooth
         
         private void BtnStart_Click(object sender, RoutedEventArgs e)
         {
+            if (_session.IsActive) return;
+            if (!_previewRunning || _capture == null || !_capture.IsOpened())
+            {
+                ShowError("Камера недоступна. Проверьте подключение и настройки.");
+                return;
+            }
+            _session.Start();
+            _finalImagePath = null;
+            _lastUniversalFolderId = null;
             // Убираем проверку на выбор события
             // Очищаем предыдущие фотографии
             foreach (var photo in _capturedPhotos)
@@ -307,89 +270,81 @@ namespace UnifiedPhotoBooth
         
         private void StartPhotoProcess()
         {
+            if (!_session.IsActive) return;
             // Запускаем отсчет
             StartCountdown(SettingsWindow.AppSettings.PhotoCountdownTime, CapturePhoto);
         }
         
-        private void CapturePhoto()
+        private async void CapturePhoto()
         {
-            if (!_previewRunning || _capture == null)
+            if (!_session.IsActive || !_previewRunning || _capture == null)
                 return;
-            
-            using (var frame = new Mat())
+            var token = _session.Token;
+            try
             {
-                if (_capture.Read(frame))
+                using (var frame = new Mat())
                 {
-                    // Применяем поворот и зеркальное отображение
-                    ApplyRotation(frame);
-                    
-                    if (SettingsWindow.AppSettings.MirrorMode)
+                    if (_capture.Read(frame) && !frame.Empty())
                     {
-                        Cv2.Flip(frame, frame, FlipMode.Y);
-                    }
-                    
-                    // Обрабатываем фото в соответствии с настройками
-                    Mat processedFrame = AdjustAspectRatioByMode(frame, 1200.0 / 1800.0, SettingsWindow.AppSettings.PhotoProcessingMode);
-                    
-                    // Добавляем обработанное фото в список
-                    _capturedPhotos.Add(processedFrame);
-                    
-                    ShowStatus($"Фото {_currentPhotoIndex + 1} из {SettingsWindow.AppSettings.PhotoCount}", "Фотография сделана!");
-                    
-                    _currentPhotoIndex++;
-                    
-                    // Проверяем, нужно ли сделать еще фотографии
-                    if (_currentPhotoIndex < SettingsWindow.AppSettings.PhotoCount)
-                    {
-                        // Даем паузу между фотографиями
-                        Task.Delay(1000).ContinueWith(t => 
+                        // Применяем поворот и зеркальное отображение
+                        ApplyRotation(frame);
+
+                        if (SettingsWindow.AppSettings.MirrorMode)
                         {
-                            Dispatcher.Invoke(() => 
-                            {
-                                ShowStatus($"Подготовка к фото {_currentPhotoIndex + 1}", "Позируйте для следующей фотографии");
-                                StartPhotoProcess();
-                            });
-                        });
+                            Cv2.Flip(frame, frame, FlipMode.Y);
+                        }
+                    
+                        // Обрабатываем фото в соответствии с настройками
+                        Mat processedFrame = frame.Clone();
+                    
+                        // Добавляем обработанное фото в список
+                        _capturedPhotos.Add(processedFrame);
+                    
+                        ShowStatus($"Фото {_currentPhotoIndex + 1} из {SettingsWindow.AppSettings.PhotoCount}", "Фотография сделана!");
+                    
+                        _currentPhotoIndex++;
+                    
+                        // Проверяем, нужно ли сделать еще фотографии
+                        if (_currentPhotoIndex < SettingsWindow.AppSettings.PhotoCount)
+                        {
+                            // Даем паузу между фотографиями
+                            await Task.Delay(1000, token);
+                            token.ThrowIfCancellationRequested();
+                            ShowStatus($"Подготовка к фото {_currentPhotoIndex + 1}", "Позируйте для следующей фотографии");
+                            StartPhotoProcess();
+                        }
+                        else
+                        {
+                            // Все фотографии сделаны, переходим к их обработке
+                            await Task.Delay(1000, token);
+                            token.ThrowIfCancellationRequested();
+                            ShowStatus("Обработка фотографий", "Пожалуйста, подождите...");
+                            ProcessPhotos();
+                            _session.Cancel();
+                        }
                     }
                     else
                     {
-                        // Все фотографии сделаны, переходим к их обработке
-                        Task.Delay(1000).ContinueWith(t =>
-                        {
-                            Dispatcher.Invoke(() =>
-                            {
-                                ShowStatus("Обработка фотографий", "Пожалуйста, подождите...");
-                                ProcessPhotos();
-                            });
-                        });
+                        BtnReset_Click(null, null);
+                        ShowError("Не удалось сделать фотографию. Проверьте камеру.");
                     }
                 }
-                else
-                {
-                    ShowError("Не удалось сделать фотографию. Проверьте камеру.");
-                }
             }
-        }
-        
-        private Mat ProcessPhoto(Mat photo, double targetWidth, double targetHeight)
-        {
-            if (photo == null)
-                return null;
-            
-            // Просто изменяем размер фото без дополнительной обработки
-            Mat processedPhoto = new Mat();
-            Cv2.Resize(photo, processedPhoto, new OpenCvSharp.Size(targetWidth, targetHeight));
-            return processedPhoto;
-        }
-        
-        private Mat AdjustAspectRatio(Mat frame, double targetAspectRatio)
-        {
-            // Используем обрезку как режим по умолчанию для обратной совместимости
-            return AdjustAspectRatioByMode(frame, targetAspectRatio, ImageProcessingMode.Crop);
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                BtnReset_Click(null, null);
+                ShowError($"Ошибка при съемке: {ex.Message}");
+            }
         }
         
         private void BtnReset_Click(object sender, RoutedEventArgs e)
         {
+            CancelCapture();
+            _finalImagePath = null;
+            _lastUniversalFolderId = null;
+            imgResult.Source = null;
+            imgQrCode.Source = null;
             // Сбрасываем состояние
             _currentPhotoIndex = 0;
             
@@ -413,6 +368,24 @@ namespace UnifiedPhotoBooth
             ShowStatus("Готов к съемке", "Нажмите 'Начать', чтобы сделать фотографии");
         }
         
+        private void CancelCapture()
+        {
+            _countdownTimer.Stop();
+            _onCountdownComplete = null;
+            txtCountdown.Visibility = Visibility.Collapsed;
+            _session.Cancel();
+        }
+
+        public void SuspendCamera()
+        {
+            if (_session.IsActive) BtnReset_Click(null, null);
+            StopPreview();
+            foreach (var photo in _capturedPhotos) photo?.Dispose();
+            _capturedPhotos.Clear();
+        }
+
+        public void ResumeCamera() => StartPreview();
+
         private async void BtnShare_Click(object sender, RoutedEventArgs e)
         {
             if (string.IsNullOrEmpty(_finalImagePath) || !File.Exists(_finalImagePath))
@@ -421,6 +394,7 @@ namespace UnifiedPhotoBooth
                 return;
             }
             
+            string imagePath = _finalImagePath;
             try
             {
                 ShowStatus("Загрузка фото", "Пожалуйста, подождите...");
@@ -432,7 +406,9 @@ namespace UnifiedPhotoBooth
                 
                 // Загружаем фото в Google Drive
                 string folderName = $"PhotoBooth_{System.DateTime.Now:yyyyMMdd_HHmmss}";
-                var result = await _driveService.UploadPhotoAsync(_finalImagePath, folderName, _eventFolderId, false, _lastUniversalFolderId);
+                var result = await _driveService.UploadPhotoAsync(imagePath, folderName, _eventFolderId, false, _lastUniversalFolderId);
+                using var qrCode = result.QrCode;
+                if (!IsLoaded || _finalImagePath != imagePath) return;
                 
                 // Сохраняем ID папки для возможного повторного использования
                 _lastUniversalFolderId = result.FolderId;
@@ -744,6 +720,7 @@ namespace UnifiedPhotoBooth
         
         private void CountdownTimer_Tick(object sender, EventArgs e)
         {
+            if (!_session.IsActive || !_countdownTimer.IsEnabled) return;
             _countdownValue--;
             
             if (_countdownValue > 0)
@@ -756,7 +733,9 @@ namespace UnifiedPhotoBooth
                 txtCountdown.Visibility = Visibility.Collapsed;
                 
                 // Делаем снимок после завершения отсчета
-                _onCountdownComplete?.Invoke();
+                var onComplete = _onCountdownComplete;
+                _onCountdownComplete = null;
+                onComplete?.Invoke();
             }
         }
         
@@ -768,11 +747,12 @@ namespace UnifiedPhotoBooth
         
         private Mat CreateCollage()
         {
+            Mat result = null;
             try
             {
+                if (_capturedPhotos.Count == 0) throw new InvalidOperationException("Нет фотографий для коллажа.");
                 // Создаем коллаж на основе шаблона, если он есть
                 string frameTemplatePath = SettingsWindow.AppSettings.FrameTemplatePath;
-                Mat result;
                 
                 // Всегда используем фиксированные размеры: 1200x1800, независимо от ориентации
                 int finalWidth = 1200;
@@ -781,7 +761,8 @@ namespace UnifiedPhotoBooth
                 if (!string.IsNullOrEmpty(frameTemplatePath) && File.Exists(frameTemplatePath))
                 {
                     // Загружаем шаблон
-                    Mat frameTemplate = Cv2.ImRead(frameTemplatePath);
+                    result = Cv2.ImRead(frameTemplatePath);
+                    Mat frameTemplate = result;
                     
                     // Масштабируем шаблон до нужного размера, если необходимо
                     if (frameTemplate.Width != finalWidth || frameTemplate.Height != finalHeight)
@@ -794,6 +775,8 @@ namespace UnifiedPhotoBooth
                     
                     // Вставляем фотографии в позиции на шаблоне
                     var positions = SettingsWindow.AppSettings.PhotoPositions;
+                    if (positions == null || positions.Count == 0)
+                        throw new InvalidOperationException("Настройте области фотографий для выбранного шаблона.");
                     
                     // Логируем информацию о позициях и фотографиях
                     System.Diagnostics.Debug.WriteLine($"Создание коллажа: найдено {positions.Count} позиций и {_capturedPhotos.Count} фотографий");
@@ -817,57 +800,17 @@ namespace UnifiedPhotoBooth
                     
                     for (int i = 0; i < photoCount; i++)
                     {
-                        // Дополнительная проверка на выход за границы массива
-                        if (i >= _capturedPhotos.Count || i >= positions.Count) break;
-                        
-                        var photo = _capturedPhotos[i].Clone(); // Клонируем для безопасности операций
                         var pos = positions[i];
-                        
-                        // Масштабируем координаты и размеры позиции
-                        double scaledX = pos.X * scaleX;
-                        double scaledY = pos.Y * scaleY;
-                        double scaledWidth = pos.Width * scaleX;
-                        double scaledHeight = pos.Height * scaleY;
-                        
-                        System.Diagnostics.Debug.WriteLine($"Фото {i+1}: исходные координаты ({pos.X}, {pos.Y}, {pos.Width}, {pos.Height}) -> масштабированные ({scaledX}, {scaledY}, {scaledWidth}, {scaledHeight})");
-                        
-                        // Изменяем размер фото для соответствия позиции в шаблоне
-                        Mat processedPhoto = new Mat();
-                        Cv2.Resize(photo, processedPhoto, new OpenCvSharp.Size(scaledWidth, scaledHeight));
-                        photo.Dispose();
-                        
-                        // Проверяем границы перед созданием ROI
-                        int x = (int)Math.Max(0, Math.Min(scaledX, result.Width - 1));
-                        int y = (int)Math.Max(0, Math.Min(scaledY, result.Height - 1));
-                        int w = (int)Math.Min(scaledWidth, result.Width - x);
-                        int h = (int)Math.Min(scaledHeight, result.Height - y);
-                        
-                        // Проверяем, что размеры не равны нулю
-                        if (w <= 0 || h <= 0) continue;
-                        
-                        // Создаем ROI (Region of Interest) для вставки
-                        try
-                        {
-                            // Проверяем, что размеры фото соответствуют размерам ROI
-                            if (processedPhoto.Width != w || processedPhoto.Height != h)
-                            {
-                                var temp = new Mat();
-                                Cv2.Resize(processedPhoto, temp, new OpenCvSharp.Size(w, h));
-                                processedPhoto.Dispose();
-                                processedPhoto = temp;
-                            }
-                            
-                            var roi = new Mat(result, new OpenCvSharp.Rect(x, y, w, h));
-                            processedPhoto.CopyTo(roi);
-                            processedPhoto.Dispose();
-                        }
-                        catch (Exception ex)
-                        {
-                            Dispatcher.Invoke(() =>
-                            {
-                                ShowError($"Ошибка при вставке фото {i+1}: {ex.Message}");
-                            });
-                        }
+                        if (pos == null || !double.IsFinite(pos.X) || !double.IsFinite(pos.Y) ||
+                            !double.IsFinite(pos.Width) || !double.IsFinite(pos.Height) || pos.Width <= 0 || pos.Height <= 0)
+                            throw new InvalidOperationException($"Некорректная область для фото {i + 1}.");
+                        int x = (int)Math.Clamp(pos.X * scaleX, 0, result.Width - 1);
+                        int y = (int)Math.Clamp(pos.Y * scaleY, 0, result.Height - 1);
+                        int width = (int)Math.Clamp(pos.Width * scaleX, 1, result.Width - x);
+                        int height = (int)Math.Clamp(pos.Height * scaleY, 1, result.Height - y);
+                        using var processedPhoto = PhotoImageProcessor.Resize(_capturedPhotos[i], width, height, SettingsWindow.AppSettings.PhotoProcessingMode);
+                        using var roi = new Mat(result, new Rect(x, y, width, height));
+                        processedPhoto.CopyTo(roi);
                     }
                 }
                 else
@@ -925,11 +868,10 @@ namespace UnifiedPhotoBooth
                             var photo = _capturedPhotos[i].Clone();
                             
                             // Масштабируем фото до нужного размера
-                            Mat processedPhoto = new Mat();
-                            Cv2.Resize(photo, processedPhoto, new OpenCvSharp.Size(centerPhotoWidth, photoHeight));
+                            Mat processedPhoto = PhotoImageProcessor.Resize(photo, centerPhotoWidth, photoHeight, SettingsWindow.AppSettings.PhotoProcessingMode);
                             photo.Dispose();
                             
-                            var centerRoi = new Mat(result, new OpenCvSharp.Rect(
+                            using var centerRoi = new Mat(result, new OpenCvSharp.Rect(
                                 margin, // центрируем по горизонтали
                                 (rows - 1) * photoHeight + rows * margin,
                                 centerPhotoWidth, 
@@ -948,11 +890,10 @@ namespace UnifiedPhotoBooth
                         var regularPhoto = _capturedPhotos[i].Clone();
                         
                         // Масштабируем фото до нужного размера
-                        Mat processedRegularPhoto = new Mat();
-                        Cv2.Resize(regularPhoto, processedRegularPhoto, new OpenCvSharp.Size(photoWidth, photoHeight));
+                        Mat processedRegularPhoto = PhotoImageProcessor.Resize(regularPhoto, photoWidth, photoHeight, SettingsWindow.AppSettings.PhotoProcessingMode);
                         regularPhoto.Dispose();
                         
-                        var resultRoi = new Mat(result, new OpenCvSharp.Rect(
+                        using var resultRoi = new Mat(result, new OpenCvSharp.Rect(
                             col * photoWidth + (col + 1) * margin, 
                             row * photoHeight + (row + 1) * margin, 
                             photoWidth, 
@@ -1044,26 +985,12 @@ namespace UnifiedPhotoBooth
                 }
                 
                 // Сохраняем результат
-                string fileName = $"PhotoBooth_{System.DateTime.Now:yyyyMMdd_HHmmss}.jpg";
-                _finalImagePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "photos", fileName);
-                
-                Directory.CreateDirectory(Path.GetDirectoryName(_finalImagePath));
-                Cv2.ImWrite(_finalImagePath, result);
-                
                 return result;
             }
-            catch (Exception ex)
+            catch
             {
-                Dispatcher.Invoke(() =>
-                {
-                    ShowError($"Ошибка при создании коллажа: {ex.Message}");
-                });
-                
-                // В случае ошибки возвращаем пустое изображение
-                // Всегда используем фиксированные размеры итогового изображения
-                int width = 1200;
-                int height = 1800;
-                return new Mat(height, width, MatType.CV_8UC3, Scalar.White);
+                result?.Dispose();
+                throw;
             }
         }
         
@@ -1173,102 +1100,42 @@ namespace UnifiedPhotoBooth
         
         private void ProcessPhotos()
         {
-            // Создаем коллаж из обработанных фотографий
-            var finalImage = CreateCollage();
-            
-            // Сохраняем изображение локально
+            using var finalImage = CreateCollage();
             SaveImageLocally(finalImage);
-            
-            // Автоматически загружаем на Google Drive в фоновом режиме
-            UploadToGoogleDriveAsync(finalImage);
-            
-            // Показываем результат
             imgPreview.Visibility = Visibility.Collapsed;
             imgResult.Source = BitmapSourceConverter.ToBitmapSource(finalImage);
             imgResult.Visibility = Visibility.Visible;
-            
             ShowStatus("Коллаж готов", "Ваши фотографии готовы!");
-            
-            // Обновляем кнопки
             btnReset.Visibility = Visibility.Visible;
             UpdateShareButtonVisibility();
             btnPrint.Visibility = Visibility.Visible;
+            UploadToGoogleDriveAsync(_finalImagePath);
         }
         
         private void SaveImageLocally(Mat finalImage)
         {
+            string photosDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "PhotoBooth");
+            Directory.CreateDirectory(photosDir);
+            string filePath = Path.Combine(photosDir, $"PhotoBooth_{DateTime.Now:yyyyMMdd_HHmmss_fff}_{Guid.NewGuid():N}.jpg");
+            if (!Cv2.ImWrite(filePath, finalImage)) throw new IOException("Не удалось сохранить коллаж.");
+            _finalImagePath = filePath;
+        }
+
+        private async void UploadToGoogleDriveAsync(string imagePath)
+        {
             try
             {
-                // Создаем папку для сохранения, если её нет
-                string photosDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "PhotoBooth");
-                if (!Directory.Exists(photosDir))
+                if (_driveService == null || !_driveService.IsOnline) return;
+                var result = await _driveService.UploadPhotoAsync(imagePath, Path.GetFileNameWithoutExtension(imagePath), _eventFolderId);
+                using (result.QrCode)
                 {
-                    Directory.CreateDirectory(photosDir);
+                    result.QrCode?.Save(Path.ChangeExtension(imagePath, null) + "_qr.png", System.Drawing.Imaging.ImageFormat.Png);
                 }
-                
-                // Генерируем уникальное имя файла
-                string fileName = $"PhotoBooth_{DateTime.Now:yyyyMMdd_HHmmss}.jpg";
-                _finalImagePath = Path.Combine(photosDir, fileName);
-                
-                // Сохраняем изображение
-                Cv2.ImWrite(_finalImagePath, finalImage);
-                
-                System.Diagnostics.Debug.WriteLine($"Фото сохранено локально: {_finalImagePath}");
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"Ошибка при сохранении фото локально: {ex.Message}");
+                Debug.WriteLine($"Ошибка при загрузке фото на Google Drive: {ex.Message}");
             }
         }
-        
-        private async void UploadToGoogleDriveAsync(Mat finalImage)
-        {
-            // Запускаем загрузку в отдельном потоке, чтобы не блокировать UI
-            await Task.Run(async () =>
-            {
-                try
-                {
-                    if (_driveService != null && _driveService.IsOnline)
-                    {
-                        // Создаем временный файл для загрузки
-                        string tempPath = Path.Combine(Path.GetTempPath(), $"temp_upload_{Guid.NewGuid()}.jpg");
-                        
-                        try
-                        {
-                            // Сохраняем изображение во временный файл
-                            Cv2.ImWrite(tempPath, finalImage);
-                            
-                            // Загружаем на Google Drive
-                            string folderName = $"PhotoBooth_{DateTime.Now:yyyyMMdd_HHmmss}";
-                            var result = await _driveService.UploadPhotoAsync(tempPath, folderName, _eventFolderId, false, _lastUniversalFolderId);
-                            
-                            // Сохраняем ID папки для возможного повторного использования
-                            _lastUniversalFolderId = result.FolderId;
-                            
-                            // Сохраняем QR-код локально рядом с фото
-                            if (result.QrCode != null && !string.IsNullOrEmpty(_finalImagePath))
-                            {
-                                string qrPath = Path.Combine(
-                                    Path.GetDirectoryName(_finalImagePath),
-                                    Path.GetFileNameWithoutExtension(_finalImagePath) + "_qr.png");
-                                result.QrCode.Save(qrPath, System.Drawing.Imaging.ImageFormat.Png);
-                            }
-                            
-                            System.Diagnostics.Debug.WriteLine("Фото успешно загружено на Google Drive");
-                        }
-                        finally
-                        {
-                            // Удаляем временный файл
-                            try { File.Delete(tempPath); } catch { }
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine($"Ошибка при загрузке на Google Drive: {ex.Message}");
-                    // Не показываем ошибку пользователю, так как это фоновый процесс
-                }
-            });
-        }
     }
-} 
+}

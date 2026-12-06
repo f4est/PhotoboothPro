@@ -17,10 +17,11 @@ namespace UnifiedPhotoBooth
 {
     public partial class GalleryPage : Page
     {
-        private const string PhotosDir = "photos";
-        private const string RecordingsDir = "recordings";
+        private static readonly string PhotosDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "photos");
+        private static readonly string RecordingsDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "recordings");
         private const int ThumbnailSize = 260;
         private string _eventFolderId;
+        private int _loadVersion;
         
         public GalleryPage(string eventFolderId = null)
         {
@@ -42,6 +43,7 @@ namespace UnifiedPhotoBooth
         
         private async void LoadGalleryItems()
         {
+            int version = ++_loadVersion;
             try
             {
                 galleryPanel.Children.Clear();
@@ -59,9 +61,10 @@ namespace UnifiedPhotoBooth
                     // Если событие выбрано, загружаем ТОЛЬКО файлы из Google Drive для этого события
                     await LoadEventFiles(allMediaFiles);
                 }
+                if (version != _loadVersion) return;
                 
                 // Сортируем все файлы по дате создания (сначала новые)
-                var sortedFiles = allMediaFiles.OrderByDescending(f => f.CreationTime).ToList();
+                var sortedFiles = allMediaFiles.GroupBy(f => f.FilePath, StringComparer.OrdinalIgnoreCase).Select(g => g.First()).OrderByDescending(f => f.CreationTime).ToList();
                 
                 // Создаем элементы галереи для каждого файла
                 foreach (var mediaFile in sortedFiles)
@@ -95,6 +98,8 @@ namespace UnifiedPhotoBooth
         
         private void LoadLocalFiles(List<MediaFileInfo> allMediaFiles)
         {
+            AddUserFiles(allMediaFiles, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "PhotoBooth"), false);
+            AddUserFiles(allMediaFiles, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "VideoBooth"), true);
             // Добавляем локальные фотографии
             if (Directory.Exists(PhotosDir))
             {
@@ -128,6 +133,18 @@ namespace UnifiedPhotoBooth
                         Source = "Локальный"
                     });
                 allMediaFiles.AddRange(videoFiles);
+            }
+        }
+
+        private void AddUserFiles(List<MediaFileInfo> files, string directory, bool video)
+        {
+            if (!Directory.Exists(directory)) return;
+            foreach (var path in Directory.EnumerateFiles(directory))
+            {
+                string extension = Path.GetExtension(path).ToLowerInvariant();
+                if (video ? extension != ".mp4" && extension != ".avi" : extension != ".jpg") continue;
+                var file = new FileInfo(path);
+                files.Add(new MediaFileInfo { FilePath = file.FullName, FileName = file.Name, CreationTime = file.CreationTime, Type = video ? "Видео" : "Фото", Extension = extension });
             }
         }
         
@@ -1088,4 +1105,4 @@ namespace UnifiedPhotoBooth
             NavigationService.GoBack();
         }
     }
-} 
+}

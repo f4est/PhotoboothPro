@@ -90,9 +90,6 @@ namespace UnifiedPhotoBooth
         // Статические настройки приложения
         public static AppSettings AppSettings { get; set; } = new AppSettings();
         
-        // Флаг для обозначения того, было ли окно настроек инициализировано
-        private static bool _isInitialized = false;
-        
         // Переменные для редактирования позиций фотографий
         private Canvas _positionCanvas;
         private List<PositionRect> _positionRects;
@@ -107,24 +104,12 @@ namespace UnifiedPhotoBooth
             this.Topmost = true;
             this.Owner = Application.Current.MainWindow;
             
-            // Загружаем настройки при старте, если они есть
-            LoadSettings();
-            
             // Инициализируем UI элементы на основе настроек
             InitializeUIFromSettings();
             
             // Подписываемся на события для QR-кода
             InitializeQrCodeEvents();
             
-            // Если настройки еще не были инициализированы, инициализируем их
-            if (!_isInitialized)
-            {
-                LoadSettings();
-                _isInitialized = true;
-            }
-            
-            // Инициализация элементов интерфейса значениями из настроек
-            InitializeUIFromSettings();
             InitializePrinterUiEvents();
 
             // Нефиксирующая модальность и подсказка пути
@@ -239,13 +224,18 @@ namespace UnifiedPhotoBooth
             RefreshMicrophoneList();
             
             // Устанавливаем выбранную камеру
-            if (cbCameras.Items.Count > AppSettings.CameraIndex && AppSettings.CameraIndex >= 0)
+            cbCameras.SelectedValuePath = "Tag";
+            cbCameras.SelectedValue = AppSettings.CameraIndex;
+            // Keep the saved device index even when that camera is temporarily unavailable.
+            if (cbCameras.SelectedIndex < 0)
             {
-                cbCameras.SelectedIndex = AppSettings.CameraIndex;
-            }
-            else if (cbCameras.Items.Count > 0)
-            {
-                cbCameras.SelectedIndex = 0;
+                var unavailable = new ComboBoxItem
+                {
+                    Content = $"Камера {AppSettings.CameraIndex} (недоступна)",
+                    Tag = AppSettings.CameraIndex
+                };
+                cbCameras.Items.Add(unavailable);
+                cbCameras.SelectedItem = unavailable;
             }
             
             // Устанавливаем выбранный микрофон
@@ -624,11 +614,11 @@ namespace UnifiedPhotoBooth
                 try
                 {
                     // Пытаемся открыть камеру
-                    using (var capture = new OpenCvSharp.VideoCapture(i))
+                    using (var capture = new OpenCvSharp.VideoCapture(i, OpenCvSharp.VideoCaptureAPIs.DSHOW))
                     {
                         if (capture.IsOpened())
                         {
-                            cbCameras.Items.Add($"Камера {i}");
+                            cbCameras.Items.Add(new ComboBoxItem { Content = $"Камера {i}", Tag = i });
                         }
                     }
                 }
@@ -637,7 +627,7 @@ namespace UnifiedPhotoBooth
             
             if (cbCameras.Items.Count == 0)
             {
-                cbCameras.Items.Add("Камеры не найдены");
+                cbCameras.Items.Add(new ComboBoxItem { Content = "Камеры не найдены", IsEnabled = false });
             }
         }
         
@@ -2544,7 +2534,8 @@ namespace UnifiedPhotoBooth
                 // Сохраняем настройки из интерфейса
                 if (cbCameras.SelectedIndex >= 0)
                 {
-                    AppSettings.CameraIndex = cbCameras.SelectedIndex;
+                    if (cbCameras.SelectedItem is ComboBoxItem camera && camera.Tag is int cameraIndex)
+                        AppSettings.CameraIndex = cameraIndex;
                 }
                 
                 // Получаем значение RotationMode из ComboBox
@@ -2613,7 +2604,7 @@ namespace UnifiedPhotoBooth
                     AppSettings.VideoCountdownTime = videoCountdownTime;
                 }
                 
-                if (cbMicrophones.SelectedIndex >= 0)
+                if (cbMicrophones.SelectedIndex >= 0 && NAudio.Wave.WaveIn.DeviceCount > 0)
                 {
                     AppSettings.MicrophoneIndex = cbMicrophones.SelectedIndex;
                 }
@@ -2631,9 +2622,10 @@ namespace UnifiedPhotoBooth
                 }
                 
                 // Сохраняем настройки принтера
-                if (cbPrinters.SelectedValue != null)
+                if (cbPrinters.SelectedItem is string printer && System.Drawing.Printing.PrinterSettings.InstalledPrinters.Cast<string>().Contains(printer))
                 {
-                    AppSettings.SelectedPrinter = cbPrinters.SelectedValue.ToString();
+                    AppSettings.SelectedPrinter = printer;
+                    AppSettings.PrinterName = printer;
                 }
                 
                 if (double.TryParse(txtPrintWidth.Text, out double printWidth))
@@ -2657,6 +2649,9 @@ namespace UnifiedPhotoBooth
                     // Если выбран пресет, синхронизируем ширину/высоту
                     ApplyPaperPresetToDimensions(AppSettings.PaperPreset);
                 }
+                // Presets update the text fields; persist their resulting dimensions as well.
+                if (TryParseDimension(txtPrintWidth.Text, out double presetWidth)) AppSettings.PrintWidth = presetWidth;
+                if (TryParseDimension(txtPrintHeight.Text, out double presetHeight)) AppSettings.PrintHeight = presetHeight;
                 // Количество копий убрано из настроек по запросу пользователя
 
                 // Флаг "Растянуть на всю страницу"
@@ -3039,6 +3034,12 @@ namespace UnifiedPhotoBooth
             }
         }
 
+        private static bool TryParseDimension(string text, out double value)
+        {
+            return double.TryParse(text.Replace(',', '.'), System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out value) && double.IsFinite(value) && value > 0;
+        }
+
         private void BtnPrinterSettings_Click(object sender, RoutedEventArgs e)
         {
             try
@@ -3057,8 +3058,11 @@ namespace UnifiedPhotoBooth
                 {
                     // Сохраняем настройки принтера
                     AppSettings.SelectedPrinter = printDialog.PrintQueue.FullName;
-                    AppSettings.PrintWidth = printDialog.PrintableAreaWidth;
-                    AppSettings.PrintHeight = printDialog.PrintableAreaHeight;
+                    AppSettings.PrintWidth = printDialog.PrintableAreaWidth * 2.54 / 96.0;
+                    AppSettings.PrintHeight = printDialog.PrintableAreaHeight * 2.54 / 96.0;
+                    AppSettings.PrinterName = AppSettings.SelectedPrinter;
+                    txtPrintWidth.Text = AppSettings.PrintWidth.ToString("F2");
+                    txtPrintHeight.Text = AppSettings.PrintHeight.ToString("F2");
                     
                     // Обновляем UI
                     cbPrinters.SelectedItem = AppSettings.SelectedPrinter;
@@ -3179,4 +3183,4 @@ namespace UnifiedPhotoBooth
             PositionChanged?.Invoke();
         }
     }
-} 
+}
